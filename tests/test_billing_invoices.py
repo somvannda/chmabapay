@@ -144,6 +144,94 @@ async def test_upgrading_to_a_paid_plan_raises_an_invoice_instead_of_granting_it
     assert sub["plan"]["code"] == "free"
 
 
+async def test_the_usage_figure_counts_the_same_payments_the_quota_gates_on(client):
+    """The bar and the 402 must measure the same month.
+
+    The reports export windows on `created_at`, while `check_plan_quota` counts `paid_at`.
+    A code minted on the last day of a month and settled on the first of the next belongs
+    to the new month in enforcement, so it has to belong to the new month on the bar too.
+    Reading the export here is how the page used to promise headroom the gate refused.
+    """
+    account = await _signed_in(client, with_subscription_for="free")
+    store = await make_store(account)
+
+    now = datetime.now(UTC)
+    month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    previous_month = month_start - timedelta(days=1)
+
+    async with session_factory() as session:
+        link = await store_svc.load_link(session, store.id)
+        assert link is not None
+
+        def paid(public_id: str, *, created_at: datetime, paid_at: datetime) -> models.Payment:
+            return models.Payment(
+                public_id=public_id,
+                store_id=store.id,
+                payment_link_id=link.id,
+                amount_cents=100,
+                status=models.PAYMENT_PAID,
+                qr_string="00020101021229",
+                bill_number=f"bill-{public_id}",
+                expires_at=now + timedelta(minutes=5),
+                created_at=created_at,
+                paid_at=paid_at,
+            )
+
+        session.add_all(
+            [
+                # Minted last month, settled now: the gate counts it this month.
+                paid("pay_usage_a", created_at=previous_month, paid_at=now),
+                paid("pay_usage_c", created_at=previous_month, paid_at=now),
+                # Minted now, settled last month: the export counted it, the gate never
+                # will.
+                paid("pay_usage_b", created_at=now, paid_at=previous_month),
+            ]
+        )
+        await session.commit()
+
+    body = (await client.get("/api/v1/billing/subscription")).json()
+    assert body["payments_used_this_month"] == 2
+
+    # Both views are correct for their own question — they just answer different ones.
+    report = await client.get(
+        f"/api/v1/reports/payments.json?from={month_start.date().isoformat()}&per_page=1"
+    )
+    assert report.json()["summary"]["total_matching_paid_count"] == 1
+
+
+async def test_invoices_can_be_capped_for_a_summary_view(client):
+    """The settings tab asks for `?limit=5`; the parameter used to be discarded, so it
+    downloaded the whole history to render five rows."""
+    account = await _signed_in(client, with_subscription_for="free")
+    async with session_factory() as session:
+        for month in ("2026-01", "2026-02", "2026-03"):
+            session.add(
+                models.PlanInvoice(
+                    account_id=account.id,
+                    period_month=month,
+                    status="paid",
+                    base_fee_cents=999,
+                    total_due_cents=999,
+                )
+            )
+        await session.commit()
+
+    res = await client.get("/api/v1/billing/invoices?limit=2")
+    assert res.status_code == 200
+    body = res.json()
+    assert [row["period_month"] for row in body["data"]] == ["2026-03", "2026-02"]
+    assert body["meta"]["limit"] == 2
+
+    # No limit keeps the whole history, which is what every other caller already gets.
+    unpaged = (await client.get("/api/v1/billing/invoices")).json()
+    assert [row["period_month"] for row in unpaged["data"]] == [
+        "2026-03",
+        "2026-02",
+        "2026-01",
+    ]
+    assert unpaged["meta"]["limit"] is None
+
+
 async def test_paying_the_invoice_is_what_puts_the_new_plan_in_force(client):
     account = await _signed_in(client, with_subscription_for="free")
     await client.post("/api/v1/billing/change-plan", json={"plan_code": "pro"})
@@ -196,20 +284,171 @@ async def test_paying_the_invoice_is_what_puts_the_new_plan_in_force(client):
     assert sub["plan"]["code"] == "pro"
 
 
-async def test_a_downgrade_still_applies_immediately(client):
-    """Nothing to collect, and making a merchant wait to *leave* a paid plan would
-    trap them on it."""
+async def test_a_downgrade_is_scheduled_for_the_end_of_the_paid_window(client):
+    """A cheaper plan must not throw away days the merchant already paid for.
+
+    The old behavior canceled coverage on the click. That was right when a downgrade was
+    the only way out of a freeze, but for a healthy account it silently burned the rest of
+    the period. The choice is parked instead; the paid plan stays in force until its end.
+    """
     account = await _signed_in(client, with_subscription_for="starter")
 
     res = await client.post("/api/v1/billing/change-plan", json={"plan_code": "free"})
     assert res.status_code == 200
-    assert res.json()["payment_required"] is False
-    assert res.json()["invoice"] is None
+    body = res.json()
+    assert body["payment_required"] is False
+    assert body["invoice"] is None
+    assert body["scheduled_change_at"] is not None
 
     subs = await _subscriptions_for(account.id)
-    assert [s.status for s in subs] == ["canceled", "active"]
+    assert [s.status for s in subs] == ["active", "scheduled"]
+    sub = (await client.get("/api/v1/billing/subscription")).json()
+    assert sub["plan"]["code"] == "starter", "the paid plan is still in force"
+    assert sub["scheduled_plan"]["code"] == "free"
+    assert sub["scheduled_change_at"] is not None
+
+
+async def test_the_scheduled_downgrade_takes_effect_at_the_period_end(client):
+    account = await _signed_in(client, with_subscription_for="starter")
+    await client.post("/api/v1/billing/change-plan", json={"plan_code": "free"})
+    scheduled = next(
+        s for s in await _subscriptions_for(account.id) if s.status == "scheduled"
+    )
+
+    async with session_factory() as session:
+        summary = await billing_svc.apply_scheduled_changes(
+            session, now=scheduled.next_billing_at
+        )
+    assert summary["scheduled_applied"] == 1
+
+    assert [s.status for s in await _subscriptions_for(account.id)] == [
+        "canceled",
+        "active",
+    ]
     sub = (await client.get("/api/v1/billing/subscription")).json()
     assert sub["plan"]["code"] == "free"
+    assert sub["scheduled_plan"] is None
+
+
+async def test_reselecting_the_current_plan_cancels_a_scheduled_change(client):
+    """The current card's CTA is how a merchant keeps the plan they already have."""
+    account = await _signed_in(client, with_subscription_for="starter")
+    await client.post("/api/v1/billing/change-plan", json={"plan_code": "free"})
+
+    res = await client.post("/api/v1/billing/change-plan", json={"plan_code": "starter"})
+    assert res.status_code == 200, res.text
+    assert res.json()["scheduled_change_at"] is None
+
+    subs = await _subscriptions_for(account.id)
+    assert [s.status for s in subs] == ["active", "canceled"]
+    sub = (await client.get("/api/v1/billing/subscription")).json()
+    assert sub["scheduled_plan"] is None
+    assert sub["plan"]["code"] == "starter"
+
+
+async def test_upgrading_cancels_a_scheduled_downgrade(client):
+    """A change of mind is a new purchase, not two plans queued at once."""
+    account = await _signed_in(client, with_subscription_for="starter")
+    await client.post("/api/v1/billing/change-plan", json={"plan_code": "free"})
+
+    res = await client.post("/api/v1/billing/change-plan", json={"plan_code": "pro"})
+    assert res.status_code == 200, res.text
+    assert res.json()["payment_required"] is True
+
+    statuses = sorted(s.status for s in await _subscriptions_for(account.id))
+    assert statuses == ["active", "canceled", "pending"]
+    sub = (await client.get("/api/v1/billing/subscription")).json()
+    assert sub["scheduled_plan"] is None
+    assert sub["plan"]["code"] == "starter", "the upgrade waits for payment"
+
+
+async def test_the_lead_window_bills_the_scheduled_plan_not_the_old_one(client):
+    """The window that is about to start belongs to the plan the merchant chose."""
+    account = await _signed_in(client, with_subscription_for="pro")
+    moved = await client.post(
+        "/api/v1/billing/change-plan", json={"plan_code": "starter"}
+    )
+    assert moved.status_code == 200, moved.text
+    effective = datetime.fromisoformat(moved.json()["scheduled_change_at"])
+
+    async with session_factory() as session:
+        summary = await billing_svc.issue_due_invoices(
+            session, now=effective - timedelta(days=7)
+        )
+    assert summary["subscriptions_due"] == 1
+
+    # A retried sweep must not raise a second invoice for the same window.
+    async with session_factory() as session:
+        repeat = await billing_svc.issue_due_invoices(
+            session, now=effective - timedelta(days=7)
+        )
+    assert repeat["invoices"] == 0
+
+    invoices = await _invoices_for(account.id)
+    assert len(invoices) == 1
+    assert invoices[0].base_fee_cents == 999, "Starter's fee, not Pro's renewal"
+    assert invoices[0].status == "open"
+    assert invoices[0].period_start == effective
+
+    async with session_factory() as session:
+        applied = await billing_svc.apply_scheduled_changes(session, now=effective)
+    assert applied["scheduled_applied"] == 1
+
+    subscriptions = await _subscriptions_for(account.id)
+    active = [s for s in subscriptions if s.status == "active"]
+    assert len(active) == 1
+    assert active[0].id == invoices[0].subscription_id
+    sub = (await client.get("/api/v1/billing/subscription")).json()
+    assert sub["plan"]["code"] == "starter"
+
+
+async def test_paying_a_scheduled_invoice_does_not_start_the_plan_early(client):
+    """The invoice is prepaid, but the window it buys has not started yet.
+
+    Activating on settlement is right for a purchase and wrong for a scheduled change: it
+    would start the cheaper plan immediately and silently burn the rest of the paid period,
+    which is the whole thing scheduling exists to prevent.
+    """
+    account = await _signed_in(client, with_subscription_for="pro")
+    moved = await client.post(
+        "/api/v1/billing/change-plan", json={"plan_code": "starter"}
+    )
+    effective = datetime.fromisoformat(moved.json()["scheduled_change_at"])
+
+    async with session_factory() as session:
+        await billing_svc.issue_due_invoices(
+            session, now=effective - timedelta(days=7)
+        )
+    invoice = (await _invoices_for(account.id))[0]
+
+    store = await make_store(account, name="Early Bird", external_id="early-bird")
+    async with session_factory() as session:
+        link = await store_svc.load_link(session, store.id)
+        assert link is not None
+        payment = models.Payment(
+            public_id="pay_scheduled_early",
+            store_id=store.id,
+            payment_link_id=link.id,
+            amount_cents=invoice.total_due_cents,
+            status=models.PAYMENT_PENDING,
+            qr_string="00020101021229",
+            bill_number="bill-scheduled-early",
+            expires_at=datetime.now(UTC) + timedelta(minutes=5),
+        )
+        session.add(payment)
+        await session.flush()
+        attached = await session.get(models.PlanInvoice, invoice.id)
+        assert attached is not None
+        attached.chmabapay_payment_id = payment.id
+        await session.commit()
+
+    async with session_factory() as session:
+        assert await payment_svc.mark_paid(session, "pay_scheduled_early") is not None
+
+    sub = (await client.get("/api/v1/billing/subscription")).json()
+    assert sub["plan"]["code"] == "pro", "the paid period is still running"
+    assert sub["scheduled_plan"]["code"] == "starter"
+    assert (await _invoices_for(account.id))[0].status == "paid"
 
 
 async def test_reselecting_the_current_plan_is_refused(client):
@@ -1109,6 +1348,25 @@ async def _settle_payments(account_id: int, store_id: int, count: int) -> None:
         await session.commit()
 
 
+async def _end_current_window(account_id: int) -> None:
+    """Move the live subscription's period end to now.
+
+    A downgrade with paid time left is *scheduled*; a quota test wants the change to land
+    now, which is exactly the state of a window that has ended. Nothing else changes.
+    """
+    async with session_factory() as session:
+        sub = (
+            await session.execute(
+                select(models.PlanSubscription).where(
+                    models.PlanSubscription.account_id == account_id,
+                    models.PlanSubscription.status == "active",
+                )
+            )
+        ).scalar_one()
+        sub.next_billing_at = datetime.now(UTC)
+        await session.commit()
+
+
 async def test_a_plan_choice_does_not_meter_the_month_it_was_made_in(client):
     """T-21 / §7.7.
 
@@ -1129,7 +1387,10 @@ async def test_a_plan_choice_does_not_meter_the_month_it_was_made_in(client):
     assert refused.status_code == 402
     assert refused.json()["detail"] == "quota_exceeded"
 
-    # Choosing a smaller plan mid-month is not a reason to stop serving them today.
+    # Choosing a smaller plan mid-month is not a reason to stop serving them today. The
+    # window has ended here, so the downgrade is immediate rather than parked for a later
+    # boundary; the quota rule is the same either way.
+    await _end_current_window(account.id)
     moved = await client.post(
         "/api/v1/billing/change-plan", json={"plan_code": "free_tiny"}
     )
@@ -1176,6 +1437,7 @@ async def test_the_deferral_is_reported_and_the_date_is_the_one_enforced(client)
     quiet = (await client.get("/api/v1/billing/subscription")).json()
     assert quiet["quota_deferred_until"] is None
 
+    await _end_current_window(account.id)
     moved = await client.post("/api/v1/billing/change-plan", json={"plan_code": "free_tiny"})
     assert moved.status_code == 200, moved.text
 
@@ -1207,6 +1469,32 @@ async def test_the_deferral_is_reported_and_the_date_is_the_one_enforced(client)
     cleared = (await client.get("/api/v1/billing/subscription")).json()
     assert cleared["quota_deferred_until"] is None
     assert (await client.post("/api/v1/payments", json=body)).status_code == 402
+
+
+async def test_a_scheduled_downgrade_defers_the_quota_at_its_boundary(client):
+    """The cancellation is written when the change lands, which is what starts the deferral.
+
+    A scheduled downgrade is not a cancellation yet, so the calendar-month allowance it
+    leaves behind starts at the boundary of the month the change actually happens in.
+    """
+    await _quota_plans()
+    account = await _signed_in(client, with_subscription_for="paid_tiny")
+    moved = await client.post(
+        "/api/v1/billing/change-plan", json={"plan_code": "free_tiny"}
+    )
+    assert moved.status_code == 200, moved.text
+    effective = datetime.fromisoformat(moved.json()["scheduled_change_at"])
+
+    async with session_factory() as session:
+        applied = await billing_svc.apply_scheduled_changes(session, now=effective)
+        assert applied["scheduled_applied"] == 1
+        deferred = await payment_svc.quota_deferred_until(
+            session, account.id, now=effective
+        )
+
+    assert deferred is not None
+    month_start = effective.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    assert deferred == (month_start + timedelta(days=32)).replace(day=1)
 
 
 async def test_a_new_free_account_is_metered_from_its_first_month(client):
