@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -81,6 +81,9 @@ class ChangePlanOut(BaseModel):
     # on Pro while they are still on Free.
     payment_required: bool = False
     invoice: dict[str, Any] | None = None
+    # Set when a cheaper plan was *scheduled* for the end of the paid window rather than
+    # applied now. The client says "changes on <date>" instead of "you are now on X".
+    scheduled_change_at: datetime | None = None
 
 
 def _subscription_out(sub: models.PlanSubscription, plan: models.Plan) -> dict[str, Any]:
@@ -133,6 +136,18 @@ class SubscriptionOut(BaseModel):
     # mid-month downgrade reads over-limit while nothing is blocked — this is what lets the page
     # say why instead of contradicting itself.
     quota_deferred_until: datetime | None = None
+    # The figure the billing page's usage bar shows.
+    #
+    # Counted here rather than read from the reports export. That export windows on
+    # `created_at`, while `check_plan_quota` counts `paid_at`, so a code minted one day and
+    # settled the next would be metered against one month and displayed against another —
+    # the bar would promise headroom the 402 gate then refuses. One counter, one answer:
+    # this calls the same service the gate calls.
+    payments_used_this_month: int = 0
+    # A cheaper plan the merchant chose to start when the current paid window ends. It is
+    # not in force; `subscription`/`plan` still describe what is running now.
+    scheduled_plan: PlanOut | None = None
+    scheduled_change_at: datetime | None = None
 
 
 @router.get("/notices", dependencies=SESSION_SECURITY, responses=AUTH_ERRORS)
@@ -148,41 +163,6 @@ async def list_notices(
     own systems consume.
     """
     return {"notices": await billing_svc.derive_notices(session, account)}
-
-
-async def _void_open_invoices(
-    session: AsyncSession, account_id: int, *, reason: str, now: datetime
-) -> list[models.PlanInvoice]:
-    """Retire every unpaid invoice on the account, and record why.
-
-    Used where a merchant resolves a balance by choosing a different plan rather than paying
-    it (§7.5). Voiding is not tidiness — it *is* the resolution: the freeze is keyed on an open
-    overdue invoice, so a merchant who moved to Starter while the Pro invoice stayed open would
-    be frozen *on Starter*, permanently, blocked by a plan they have already declined to buy.
-
-    Every unpaid one, not just the oldest, because `find_open_invoice` refuses a new purchase
-    while anything is outstanding — leaving one behind would recreate the same trap on the next
-    click. The rows are kept, marked `void` with a reason: "the merchant walked away" and "the
-    platform never should have billed this" are different stories to tell a year later.
-    """
-    rows = list(
-        (
-            await session.execute(
-                select(models.PlanInvoice).where(
-                    models.PlanInvoice.account_id == account_id,
-                    models.PlanInvoice.status.in_(billing_svc.UNPAID_STATUSES),
-                )
-            )
-        )
-        .scalars()
-        .all()
-    )
-    for invoice in rows:
-        invoice.status = billing_svc.INVOICE_VOID
-        invoice.void_reason = reason
-        invoice.voided_at = now
-        invoice.updated_at = now
-    return rows
 
 
 @router.get(
@@ -201,9 +181,25 @@ async def get_subscription(
     # card needs when there is no subscription left to describe.
     outstanding = await billing_svc.find_open_invoice(session, account.id)
     outstanding_id = outstanding.id if outstanding is not None else None
+    used = await svc.count_paid_payments_this_month(session, account.id)
+    scheduled_sub, scheduled_plan = await billing_svc.get_scheduled_subscription(
+        session, account.id
+    )
+    scheduled_fields = {
+        "scheduled_plan": PlanOut.from_model(scheduled_plan)
+        if scheduled_plan is not None
+        else None,
+        "scheduled_change_at": scheduled_sub.next_billing_at
+        if scheduled_sub is not None
+        else None,
+    }
     if sub is None or plan is None:
         return SubscriptionOut(
-            subscription=None, plan=None, outstanding_invoice_id=outstanding_id
+            subscription=None,
+            plan=None,
+            outstanding_invoice_id=outstanding_id,
+            payments_used_this_month=used,
+            **scheduled_fields,
         )
     return SubscriptionOut(
         subscription=_subscription_out(sub, plan),
@@ -213,6 +209,8 @@ async def get_subscription(
         # Only asked when there is a plan in force: with no subscription there is no allowance
         # for a deferral to postpone.
         quota_deferred_until=await svc.quota_deferred_until(session, account.id),
+        payments_used_this_month=used,
+        **scheduled_fields,
     )
 
 
@@ -255,14 +253,18 @@ async def change_plan(
     it when the money arrives. `_get_active_sub` only reads `trial`/`active`, so a
     pending subscription grants nothing in the meantime.
 
-    A move to a free tier still applies immediately — there is nothing to collect,
-    and making a downgrade wait on a payment would trap a merchant on a plan they
-    are trying to leave. It does enforce the allowance that choice implies
-    (`apply_store_cap`), because otherwise "downgrade to Free" would be a way to keep
-    every store running for nothing.
+    A move to a *cheaper* plan with paid time left is scheduled for the end of that time
+    instead of canceling immediately. The old plan stays in force — the merchant keeps every
+    day they paid for — and a `scheduled` row records the choice. The billing sweep raises the
+    new plan's invoice in the lead window and `apply_scheduled_changes` puts it in force at
+    the period boundary. Two exceptions stay immediate: a frozen account (the downgrade is how
+    the hold is lifted) and Free chosen to write off a current-period debt. The immediate free
+    branch enforces the allowance it implies (`apply_store_cap`), because otherwise "downgrade
+    to Free" would be a way to keep every store running for nothing.
 
     An unpaid invoice blocks a new purchase rather than accruing beside it: two open
-    periods through one QR flow is a conversation, not a checkout.
+    periods through one QR flow is a conversation, not a checkout. A renewal invoice for a
+    future window the merchant is leaving is the exception — it is withdrawn, not collected.
     """
     res = await session.execute(
         select(models.Plan).where(models.Plan.code == body.plan_code)
@@ -275,12 +277,117 @@ async def change_plan(
 
     old_sub, old_plan = await _get_active_sub(session, account.id)
     old_code = old_plan.code if old_plan else None
+    scheduled_sub, scheduled_plan = await billing_svc.get_scheduled_subscription(
+        session, account.id
+    )
     now = datetime.now(UTC)
 
+    # Re-selecting the plan you are on is not a purchase. With a scheduled change in
+    # flight, though, it is how the merchant calls that change off ("Keep Pro").
     if old_plan is not None and old_plan.id == new_plan.id:
-        # Re-selecting the plan you are on is not a purchase. Without this, a
-        # merchant on Pro could click Pro and invoice themselves a second time.
-        raise HTTPException(status_code=400, detail="plan_unchanged")
+        if scheduled_sub is None:
+            raise HTTPException(status_code=400, detail="plan_unchanged")
+        await billing_svc.cancel_scheduled_changes(session, account.id, now=now)
+        audit.record(
+            session,
+            actor=account,
+            action="plan.change_canceled",
+            target_type="Account",
+            target_id=account.id,
+            details={
+                "kept_plan": old_plan.code,
+                "dropped_plan": scheduled_plan.code if scheduled_plan else None,
+            },
+        )
+        await session.commit()
+        await session.refresh(old_sub)
+        return ChangePlanOut(subscription=_subscription_out(old_sub, old_plan))
+
+    cheaper = (
+        old_plan is not None
+        and old_sub is not None
+        and new_plan.monthly_fee_cents < old_plan.monthly_fee_cents
+    )
+    period_open = (
+        old_sub is not None and billing_svc.as_utc(old_sub.next_billing_at) > now
+    )
+    outstanding = await billing_svc.find_open_invoice(session, account.id)
+    owes_for_current_period = outstanding is not None and (
+        outstanding.period_start is None
+        or billing_svc.as_utc(outstanding.period_start) <= now
+    )
+
+    # A cheaper plan with paid time left is scheduled for the end of that time, so the
+    # merchant keeps every day they paid for. Immediate only when there is nothing to
+    # protect: a frozen account (the hold is the escape route), a window that already
+    # ended, or Free chosen to write off a current-period debt.
+    if (
+        cheaper
+        and old_sub is not None
+        and old_plan is not None
+        and period_open
+        and account.status != models.ACCOUNT_RESTRICTED
+        and not (new_plan.monthly_fee_cents <= 0 and owes_for_current_period)
+    ):
+        if owes_for_current_period:
+            # A paid target cannot be scheduled while the period in force is unpaid; the
+            # merchant settles that invoice first. (Free is the exception above: choosing
+            # it writes the debt off, which is the existing escape route.)
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"open_invoice_unpaid: invoice {outstanding.id} for "
+                    f"{outstanding.period_month} is still unpaid"
+                ),
+            )
+
+        # A previous choice, a parked upgrade and a renewal invoice for a window the
+        # merchant is leaving are all superseded by this click.
+        await billing_svc.cancel_scheduled_changes(session, account.id, now=now)
+        await billing_svc.cancel_pending_purchases(session, account.id, now=now)
+        outstanding = await billing_svc.find_open_invoice(session, account.id)
+        if outstanding is not None:
+            period_start = billing_svc.as_utc(outstanding.period_start)
+            if period_start is None or period_start <= now:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"open_invoice_unpaid: invoice {outstanding.id} for "
+                        f"{outstanding.period_month} is still unpaid"
+                    ),
+                )
+            await billing_svc.void_open_invoices(
+                session, account.id, reason=billing_svc.VOID_SUPERSEDED, now=now
+            )
+
+        scheduled = models.PlanSubscription(
+            account_id=account.id,
+            plan_id=new_plan.id,
+            status=billing_svc.SUBSCRIPTION_SCHEDULED,
+            started_at=None,
+            next_billing_at=old_sub.next_billing_at,
+        )
+        session.add(scheduled)
+        await session.flush()
+
+        audit.record(
+            session,
+            actor=account,
+            action="plan.change_scheduled",
+            target_type="Account",
+            target_id=account.id,
+            details={
+                "from_plan": old_code,
+                "to_plan": new_plan.code,
+                "effective_at": scheduled.next_billing_at.isoformat(),
+            },
+        )
+        await session.commit()
+        await session.refresh(scheduled)
+        return ChangePlanOut(
+            subscription=_subscription_out(old_sub, old_plan),
+            scheduled_change_at=scheduled.next_billing_at,
+        )
 
     if new_plan.monthly_fee_cents <= 0:
         # Moving to Free writes off whatever is outstanding, because there is nothing left to
@@ -288,7 +395,9 @@ async def change_plan(
         # merchant mid-renewal-window keeps an open claim on a plan they have just left, which
         # blocks their next purchase (`find_open_invoice`) and, for a frozen account, keeps them
         # frozen on Free — the exact trap §7.5 exists to prevent.
-        await _void_open_invoices(
+        await billing_svc.cancel_scheduled_changes(session, account.id, now=now)
+        await billing_svc.cancel_pending_purchases(session, account.id, now=now)
+        await billing_svc.void_open_invoices(
             session, account.id, reason=billing_svc.VOID_DOWNGRADED, now=now
         )
         # And a freeze follows the debt it is keyed on: the debt is gone, so the hold is too.
@@ -328,6 +437,11 @@ async def change_plan(
         await session.refresh(new_sub)
         return ChangePlanOut(subscription=_subscription_out(new_sub, new_plan))
 
+    # A paid target: an upgrade, a frozen account choosing a plan it can afford, or a
+    # downgrade whose window has already ended. Any schedule in flight is superseded.
+    if scheduled_sub is not None:
+        await billing_svc.cancel_scheduled_changes(session, account.id, now=now)
+
     # An unpaid invoice blocks a second purchase. Two periods settled through one QR flow is
     # a conversation rather than a checkout. This replaces the old calendar-month guard,
     # which drifted against the 30-day credit and happily let a merchant accrue two unpaid
@@ -347,7 +461,7 @@ async def change_plan(
                     f"{outstanding.period_month} is still unpaid"
                 ),
             )
-        await _void_open_invoices(
+        await billing_svc.void_open_invoices(
             session, account.id, reason=billing_svc.VOID_DOWNGRADED, now=now
         )
         # The coverage whose window was just written off is retired with it. Leaving it `active`
@@ -494,21 +608,32 @@ def _serialize_invoice(invoice: models.PlanInvoice) -> dict[str, Any]:
 @router.get("/invoices", dependencies=SESSION_SECURITY, responses=AUTH_ERRORS)
 async def list_invoices(
     period_month: str | None = None,
+    # The settings tab has always asked for `?limit=5`; FastAPI discarded the unknown
+    # parameter and the route returned the whole history. `limit=None` keeps every existing
+    # caller's answer unchanged unless it asked for a cap.
+    limit: int | None = Query(default=None, ge=1, le=100),
     account: models.Account = Depends(get_current_session_account),
     session: AsyncSession = Depends(get_session),
 ):
     stmt = (
         select(models.PlanInvoice)
         .where(models.PlanInvoice.account_id == account.id)
-        .order_by(models.PlanInvoice.period_month.desc())
+        # `id` breaks ties: a voided claim and its replacement can share a period month,
+        # and paging over an unstable order can show a row twice or skip one.
+        .order_by(
+            models.PlanInvoice.period_month.desc(),
+            models.PlanInvoice.id.desc(),
+        )
     )
     if period_month:
         stmt = stmt.where(models.PlanInvoice.period_month == period_month)
+    if limit is not None:
+        stmt = stmt.limit(limit)
     res = await session.execute(stmt)
     invoices = list(res.scalars().all())
     return {
         "data": [_serialize_invoice(inv) for inv in invoices],
-        "meta": {"filter_period_month": period_month or "all"},
+        "meta": {"filter_period_month": period_month or "all", "limit": limit},
     }
 
 

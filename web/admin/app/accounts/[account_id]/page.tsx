@@ -77,6 +77,12 @@ type AdminInvoice = {
 type AccountDetail = {
   account: AccountProfile;
   plan: AccountPlan;
+  // A downgrade the merchant has already chosen, effective at the end of the paid window.
+  scheduled_change?: {
+    plan_code?: string | null;
+    plan_name?: string | null;
+    effective_at?: string | null;
+  } | null;
   counts: { stores: number; payments: number };
   limits: PlanLimits;
   usage: PlanUsage;
@@ -811,6 +817,22 @@ export default function AdminAccountDetailPage({
                       )}
                     </td>
                   </tr>
+                  {detail.scheduled_change ? (
+                    <tr>
+                      <td>
+                        <div className="dash-stat-label">Scheduled change</div>
+                      </td>
+                      <td>
+                        {detail.scheduled_change.plan_name ??
+                          detail.scheduled_change.plan_code ??
+                          "—"}
+                        <span className="dash-sub">
+                          {" "}
+                          on {formatDate(detail.scheduled_change.effective_at)}
+                        </span>
+                      </td>
+                    </tr>
+                  ) : null}
                   <tr>
                     <td>
                       <div className="dash-stat-label">Payments (all time)</div>

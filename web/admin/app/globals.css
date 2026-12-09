@@ -3160,7 +3160,7 @@ body.dash-path-dashboard > .landing-footer {
 .cp-plan-bar {
   height: 6px;
   border-radius: var(--r-pill);
-  background: #eceaf4;
+  background: rgb(var(--color-line));
   overflow: hidden;
 }
 .cp-plan-fill {

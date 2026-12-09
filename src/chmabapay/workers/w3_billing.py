@@ -48,5 +48,15 @@ class BillingInvoiceWorker(Worker):
     async def process(self, job: Job) -> dict[str, object]:
         async with session_factory() as session:
             summary = await billing_svc.issue_due_invoices(session)
-        log.info("W3 billing sweep: %s", summary)
-        return {"ok": True, "processed_at": job.created_at.isoformat(), **summary}
+        # Same sweep, second phase: a scheduled downgrade whose effective instant has
+        # arrived is put in force. Running it after invoicing means the new plan's invoice
+        # for the window that is starting is already on the account.
+        async with session_factory() as session:
+            applied = await billing_svc.apply_scheduled_changes(session)
+        log.info("W3 billing sweep: %s, scheduled: %s", summary, applied)
+        return {
+            "ok": True,
+            "processed_at": job.created_at.isoformat(),
+            **summary,
+            **applied,
+        }

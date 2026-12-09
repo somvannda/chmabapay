@@ -19,6 +19,11 @@ type SubscriptionInfo = {
     base_payments_included?: number;
   } | string | null;
   next_billing_at?: string | null;
+  // The server's quota counter, counted on `paid_at` — the same rows the 402 gate reads.
+  payments_used_this_month?: number | null;
+  // A cheaper plan waiting for the current paid window to end.
+  scheduled_plan?: { name?: string; code?: string } | null;
+  scheduled_change_at?: string | null;
   [k: string]: unknown;
 };
 
@@ -43,12 +48,6 @@ function planFromSubscription(sub: SubscriptionInfo | null): {
   return { name: "Free", code: "free" };
 }
 
-function monthStartDateParam(): string {
-  const d = new Date();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  return `${d.getFullYear()}-${m}-01`;
-}
-
 function firstOfNextMonthIso(): string {
   const d = new Date();
   d.setMonth(d.getMonth() + 1);
@@ -69,6 +68,9 @@ export default function DashboardLayout({
   const [used, setUsed] = useState(0);
   const [limit, setLimit] = useState(3000);
   const [resetsLabel, setResetsLabel] = useState("");
+  const [scheduledChangeLabel, setScheduledChangeLabel] = useState<string | null>(
+    null,
+  );
   const [planLoaded, setPlanLoaded] = useState(false);
   const [signoutLoading, setSignoutLoading] = useState(false);
   const [acceptingTerms, setAcceptingTerms] = useState(false);
@@ -99,23 +101,23 @@ export default function DashboardLayout({
             typeof sub.plan === "object" && sub.plan !== null ? sub.plan : null;
           setPlanName(`${plan.name} plan`);
           setPlanCode(plan.code);
-          setLimit(planObj?.base_payments_included ?? 100);
+          // No plan object means no allowance to draw. The old `?? 100` fallback invented a
+          // 100-payment quota for an account the API had just said has no plan, so the
+          // sidebar could read "5 / 100" while the billing page (correctly) showed no bar.
+          setLimit(planObj?.base_payments_included ?? 0);
+          if (typeof sub.payments_used_this_month === "number") {
+            setUsed(sub.payments_used_this_month);
+          }
+          setScheduledChangeLabel(
+            sub.scheduled_plan?.name && sub.scheduled_change_at
+              ? `${sub.scheduled_plan.name} on ${formatDateShort(sub.scheduled_change_at)}`
+              : null,
+          );
           // The quota counts paid payments per *calendar month* (the count is read
           // from the start of this month), so it resets on the 1st. The label used
           // to show the plan's billing renewal date instead, which read as if the
           // counter reset then — a different number from what the count honours.
           setResetsLabel(formatDateShort(firstOfNextMonthIso()));
-        }
-      } catch {
-      }
-
-      try {
-        const url = `/api/v1/reports/payments.json?from=${monthStartDateParam()}&per_page=1`;
-        const repRes = await fetch(url, { credentials: "include" });
-        if (repRes.ok) {
-          const data = await repRes.json().catch(() => ({}));
-          const count = data?.summary?.total_matching_paid_count;
-          if (alive && typeof count === "number") setUsed(count);
         }
       } catch {
       }
@@ -320,6 +322,7 @@ export default function DashboardLayout({
       used={used}
       limit={limit}
       resetsLabel={resetsLabel}
+      scheduledChangeLabel={scheduledChangeLabel}
       planLoaded={planLoaded}
       onSignOut={handleSignOut}
       signoutLoading={signoutLoading}

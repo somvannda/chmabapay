@@ -76,8 +76,6 @@ async def seed_default_plans(session: AsyncSession) -> None:
                 "1 store",
                 "1 API key",
                 "3,000 payments / month",
-                "Webhook signing",
-                "CSV reports export",
             ],
         },
         {
@@ -97,8 +95,6 @@ async def seed_default_plans(session: AsyncSession) -> None:
                 "Up to 5 stores",
                 "3 API keys",
                 "15,000 payments / month",
-                "Webhook signing",
-                "CSV reports export",
             ],
         },
         {
@@ -118,8 +114,6 @@ async def seed_default_plans(session: AsyncSession) -> None:
                 "Up to 50 stores",
                 "10 API keys",
                 "1,000,000 payments / month",
-                "Webhook signing",
-                "CSV reports export",
                 "Priority support",
             ],
         },

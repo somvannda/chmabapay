@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import { SessionCta } from "@/components/SessionCta";
+import { planFeatures } from "@/components/portal/planFeatures";
 
 /**
  * The homepage canonical. Every other public page declares one; without this the
@@ -60,6 +61,11 @@ type PublicPlan = {
   tagline: string | null;
   features: string[] | null;
   is_featured: boolean;
+  // Used when a plan has no presentation copy yet, so the card still states its caps.
+  base_payments_included: number;
+  max_stores: number | null;
+  max_keys_per_account: number;
+  priority_support: boolean;
 };
 
 function backendBaseUrl(): string {
@@ -391,7 +397,8 @@ async function PricingSection() {
             </h2>
           </div>
           <p className="landing-pricing-copy">
-            Every plan includes the essentials. Upgrade when your payment volume or store count grows.
+            Every plan includes webhook signing, CSV export and the essentials. Upgrade when
+            your payment volume or store count grows.
           </p>
         </div>
 
@@ -415,7 +422,9 @@ async function PricingSection() {
 
           {plans.map((plan) => {
             const { amount, period } = planPrice(plan);
-            const features = plan.features ?? [];
+            // Only the included bullets are advertised publicly; a cross belongs on the
+            // dashboard comparison, not on the pricing page.
+            const features = planFeatures(plan).filter((item) => item.on);
             return (
               <div
                 key={plan.code}
@@ -433,9 +442,9 @@ async function PricingSection() {
 
                 <div className="landing-plan-list-dark">
                   {features.map((item) => (
-                    <div key={item} className="landing-plan-item-dark">
+                    <div key={item.label} className="landing-plan-item-dark">
                       <span className="landing-plan-check-dark">✓</span>
-                      <span>{item}</span>
+                      <span>{item.label}</span>
                     </div>
                   ))}
                 </div>
