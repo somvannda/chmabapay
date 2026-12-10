@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import NamedTuple
+from typing import Literal, NamedTuple, cast
 
 from fastapi import HTTPException
 from sqlalchemy import select
@@ -509,7 +509,10 @@ async def _probe_and_record(
                 raw_link=link.raw_link,
                 merchant_account_id=link.merchant_account_id,
                 merchant_name=link.merchant_name,
-                currency=link.currency,
+                # The column is `String(8)`, but every write goes through LinkCreate,
+                # which accepts only the two normalized codes — so this narrowing is a
+                # statement of the invariant rather than a hope about arbitrary rows.
+                currency=cast(Literal["USD", "KHR"], link.currency),
             )
         )
         results.append((link, verification))
