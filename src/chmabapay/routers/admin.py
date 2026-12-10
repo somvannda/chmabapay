@@ -363,6 +363,9 @@ async def get_account_detail(
     plan_code, plan_name, sub_status = (
         await _plans_by_account(session, [account_id])
     ).get(account_id, (None, None, None))
+    scheduled_sub, scheduled_plan = await billing_svc.get_scheduled_subscription(
+        session, account_id
+    )
 
     stores = list(
         (
@@ -440,6 +443,17 @@ async def get_account_detail(
             "name": plan_name,
             "subscription_status": sub_status,
         },
+        # A scheduled downgrade is revenue that has already been decided but has not
+        # landed; support and finance need to see it before the boundary, not after.
+        "scheduled_change": (
+            None
+            if scheduled_sub is None or scheduled_plan is None
+            else {
+                "plan_code": scheduled_plan.code,
+                "plan_name": scheduled_plan.name,
+                "effective_at": scheduled_sub.next_billing_at,
+            }
+        ),
         "counts": {
             "stores": store_counts.get(account_id, 0),
             "payments": payment_counts.get(account_id, 0),
@@ -648,6 +662,13 @@ async def assign_account_plan(
         current.canceled_at = now
         current.updated_at = now
 
+    # An operator's assignment supersedes anything the merchant had queued: a scheduled
+    # downgrade would otherwise fire later and silently undo this, and a parked purchase
+    # could activate on a payment the account no longer needs. Both invoices are withdrawn
+    # with the rows that carried them.
+    await billing_svc.cancel_scheduled_changes(session, account_id, now=now)
+    await billing_svc.cancel_pending_purchases(session, account_id, now=now)
+
     subscription = models.PlanSubscription(
         account_id=account_id,
         plan_id=plan.id,
@@ -659,6 +680,12 @@ async def assign_account_plan(
     )
     session.add(subscription)
     await session.flush()
+
+    # A drop in entitlement is a drop in entitlement, however it was chosen. Applying the
+    # cap here also releases holds when the operator moves the account up, which is the
+    # symmetric half. Without it, assigning Free from the console left a 50-store account
+    # minting codes on a one-store allowance.
+    await store_svc.apply_store_cap(session, account, max_stores=plan.max_stores)
 
     audit.record(
         session,

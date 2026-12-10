@@ -4,6 +4,7 @@ import { useSearchParams } from "next/navigation";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { readApiError } from "@/components/portal/apiError";
+import { planFeatures } from "@/components/portal/planFeatures";
 import { useToast } from "@/components/portal/Toast";
 import { useSession } from "@/components/portal/useSession";
 
@@ -24,6 +25,9 @@ type PlanOut = {
   is_public: boolean;
   tagline?: string | null;
   features?: string[] | null;
+  // The admin console's "featured" flag. The marketing page has always shown it as
+  // "Most popular"; the plan cards read it too now, unless the card is the current plan.
+  is_featured?: boolean;
 };
 
 type SubscriptionInfo = {
@@ -65,6 +69,18 @@ type SubscriptionResponse = {
   // "3,100 / 3,000" while every code still mints. The number is right and this is why, which is
   // what lets the card below say so instead of leaving the bar to contradict itself (§7.7).
   quota_deferred_until?: string | null;
+  // The server's own quota counter — the same one `check_plan_quota` gates on. Read here
+  // rather than derived from the reports export, which windows on `created_at` while the gate
+  // counts `paid_at`: a code minted one day and paid the next must not land in a different
+  // month on the bar than in the enforcement.
+  payments_used_this_month?: number | null;
+  // When the paid coverage ends. Top-level, so the card can show it even when the
+  // subscription row is gone (a frozen account can owe money with no live row).
+  current_period_end?: string | null;
+  // A cheaper plan chosen to start when the current window ends. Not in force yet:
+  // `subscription`/`plan` still describe what is running now.
+  scheduled_plan?: PlanOut | null;
+  scheduled_change_at?: string | null;
 };
 
 type Invoice = {
@@ -85,6 +101,11 @@ type Invoice = {
   due_at?: string | null;
   days_until_due?: number | null;
   is_overdue?: boolean;
+  // The window the invoice is a claim for. `period_month` is only the month the window
+  // *starts* in, so a renewal anchored on the 20th reads "2026-11" while it covers most
+  // of December — the two dates are what make the row legible.
+  period_start?: string | null;
+  period_end?: string | null;
   voided_at?: string | null;
   void_reason?: string | null;
 };
@@ -95,6 +116,8 @@ type ChangePlanResponse = {
   // it raised, and the plan only changes once that invoice is settled.
   payment_required?: boolean;
   invoice?: Invoice | null;
+  // Set when a cheaper plan was parked for the end of the paid window.
+  scheduled_change_at?: string | null;
   detail?: string;
   error?: string;
 };
@@ -143,6 +166,9 @@ function payStatusCopy(status: string): string {
  * ------------------------------------------------------------------ */
 
 const nf = new Intl.NumberFormat("en-US");
+
+// How many invoices one page of the history shows.
+const INVOICES_PER_PAGE = 8;
 
 function formatDate(iso: string | null | undefined): string {
   if (!iso) return "—";
@@ -211,57 +237,8 @@ function invoicePill(inv: Invoice): { className: string; label: string } {
   return { className: "dash-pill dash-pill-pending", label: "Open" };
 }
 
-type Feature = { label: string; on: boolean };
-
-function featuresFor(plan: PlanOut): Feature[] {
-  const rows: Feature[] = [];
-
-  // The admin console owns the plan bullets; fall back to deriving them from the
-  // numeric caps for plans that have no copy set yet.
-  if (plan.features && plan.features.length > 0) {
-    for (const label of plan.features) {
-      rows.push({ label, on: true });
-    }
-    return rows;
-  }
-
-  rows.push({
-    label: `${nf.format(plan.base_payments_included)} payments / month`,
-    on: true,
-  });
-
-  if (plan.max_stores === null) {
-    rows.push({ label: "Unlimited stores", on: true });
-  } else {
-    rows.push({
-      label: plan.max_stores === 1 ? "1 store" : `Up to ${plan.max_stores} stores`,
-      on: true,
-    });
-  }
-
-  rows.push({
-    label: `${plan.max_keys_per_account} API key${
-      plan.max_keys_per_account === 1 ? "" : "s"
-    }`,
-    on: true,
-  });
-
-  rows.push({
-    label: `${plan.max_webhooks_per_account} webhook endpoint${
-      plan.max_webhooks_per_account === 1 ? "" : "s"
-    }`,
-    on: true,
-  });
-
-  // CSV export is deliberately absent: it is available on every plan (see the
-  // launch-gap-closure spec, D6), so listing it as a ✓ in a per-plan comparison
-  // would present a capability as a tier difference.
-  rows.push({ label: "Priority support", on: plan.priority_support });
-
-  return rows;
-}
-
-/* ------------------------------------------------------------------ *
+/*
+ * ------------------------------------------------------------------ *
  * Pay-an-invoice modal
  * ------------------------------------------------------------------ */
 
@@ -441,7 +418,7 @@ export default function BillingPage() {
   const { notify } = useToast();
   // The hold is account-level, so it is the profile that says whether the page is the
   // merchant's way out rather than a read-only view of it.
-  const { profile } = useSession();
+  const { profile, refresh: refreshSession } = useSession();
   const [plans, setPlans] = useState<PlanOut[]>([]);
   const [plansLoading, setPlansLoading] = useState(true);
   const [subscription, setSubscription] = useState<SubscriptionInfo | null>(null);
@@ -452,9 +429,21 @@ export default function BillingPage() {
   // exists to paper over the difference the way `outstanding_invoice_id` has one.
   const [quotaDeferredUntil, setQuotaDeferredUntil] = useState<string | null>(null);
   const [currentPlan, setCurrentPlan] = useState<PlanOut | null>(null);
+  // The coverage end, top-level in the response. This is the field the API documents for the
+  // plan card, so the page reads it rather than reaching into a subscription row a frozen
+  // account may not have.
+  const [currentPeriodEnd, setCurrentPeriodEnd] = useState<string | null>(null);
+  // A cheaper plan waiting for the current window to end. The active plan above stays in
+  // force, so these are presentation state, not the plan the page charges against.
+  const [scheduledPlan, setScheduledPlan] = useState<PlanOut | null>(null);
+  const [scheduledAt, setScheduledAt] = useState<string | null>(null);
   const [subLoading, setSubLoading] = useState(true);
   const [invoices, setInvoices] = useState<Invoice[]>([]);
   const [invoicesLoading, setInvoicesLoading] = useState(true);
+  // Billing history is paginated in the client: the endpoint returns the account's whole
+  // history (bounded only by how long they have been a customer) and a billing page does
+  // not need a scrollbar per month.
+  const [invoicePage, setInvoicePage] = useState(0);
   const [usedThisMonth, setUsedThisMonth] = useState<number | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [changingPlanCode, setChangingPlanCode] = useState<string | null>(null);
@@ -466,6 +455,8 @@ export default function BillingPage() {
   const [invoicesError, setInvoicesError] = useState<string | null>(null);
   // The invoice being paid. Non-null means the KHQR modal is open.
   const [payInvoice, setPayInvoice] = useState<Invoice | null>(null);
+  // A cheaper plan selected and waiting on the confirmation dialog. Null means none.
+  const [confirmPlan, setConfirmPlan] = useState<PlanOut | null>(null);
   const [khqr, setKhqr] = useState<KhqrResponse | null>(null);
   const [khqrLoading, setKhqrLoading] = useState(false);
   const [khqrError, setKhqrError] = useState<string | null>(null);
@@ -506,30 +497,15 @@ export default function BillingPage() {
         setSubscription(data.subscription ?? null);
         setCurrentPlan(data.plan ?? null);
         setQuotaDeferredUntil(data.quota_deferred_until ?? null);
+        setUsedThisMonth(data.payments_used_this_month ?? null);
+        setCurrentPeriodEnd(data.current_period_end ?? null);
+        setScheduledPlan(data.scheduled_plan ?? null);
+        setScheduledAt(data.scheduled_change_at ?? null);
       }
     } catch (e) {
       setSubError(e instanceof Error ? e.message : String(e));
     } finally {
       setSubLoading(false);
-    }
-  }, []);
-
-  const loadUsage = useCallback(async () => {
-    try {
-      const d = new Date();
-      const from = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-01`;
-      const res = await fetch(
-        `/api/v1/reports/payments.json?from=${from}&per_page=1`,
-        { credentials: "include" },
-      );
-      if (res.ok) {
-        const data = await res.json().catch(() => ({}));
-        const count = data?.summary?.total_matching_paid_count;
-        if (typeof count === "number") setUsedThisMonth(count);
-      }
-    } catch {
-      // Deliberately silent: this only fills in a usage figure that already renders
-      // as "—" while unknown, so there is nothing for the page to misstate.
     }
   }, []);
 
@@ -559,8 +535,7 @@ export default function BillingPage() {
     void loadPlans();
     void loadSubscription();
     void loadInvoices();
-    void loadUsage();
-  }, [loadPlans, loadSubscription, loadInvoices, loadUsage]);
+  }, [loadPlans, loadSubscription, loadInvoices]);
 
   const loadStores = useCallback(async () => {
     setStoresError(null);
@@ -615,6 +590,9 @@ export default function BillingPage() {
 
   async function handleChangePlan(planCode: string) {
     if (changingPlanCode) return;
+    // Read before the refetch: after it the scheduled row is gone, so this is the only
+    // way to tell "called the change off" from "changed plan".
+    const wasScheduled = scheduledPlan !== null && planCode === currentCode;
     setErrorMsg(null);
     setChangingPlanCode(planCode);
     try {
@@ -627,7 +605,9 @@ export default function BillingPage() {
       if (!res.ok) throw new Error(await readApiError(res));
       const data = (await res.json().catch(() => ({}))) as ChangePlanResponse;
       await loadSubscription();
-      await loadUsage();
+      // Moving to Free lifts the hold server-side, so the profile the page gates the hold
+      // panel on has to be re-read; otherwise "Your account is on hold" outlives the fix.
+      refreshSession();
       // Keep the sidebar plan card in sync (it is owned by the dashboard layout).
       window.dispatchEvent(new Event("chmabapay:plan-changed"));
 
@@ -650,6 +630,26 @@ export default function BillingPage() {
         return;
       }
 
+      if (data.scheduled_change_at) {
+        const target =
+          orderedPlans.find((p) => p.code === planCode)?.name ?? planCode;
+        notify(
+          `${target} starts ${formatDate(data.scheduled_change_at)} — you keep ${
+            currentPlan?.name ?? "your current plan"
+          } until then.`,
+        );
+        return;
+      }
+
+      if (wasScheduled) {
+        notify(
+          `Scheduled change canceled — you are staying on ${
+            currentPlan?.name ?? planCode
+          }.`,
+        );
+        return;
+      }
+
       notify(`You are now on the ${data.subscription?.plan_name ?? planCode} plan`);
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
@@ -658,6 +658,35 @@ export default function BillingPage() {
     } finally {
       setChangingPlanCode(null);
     }
+  }
+
+  /**
+   * A cheaper plan does not end coverage any more — it is parked for the end of the paid
+   * window, which is why the confirmation explains the effective date. A frozen account
+   * still downgrades immediately: the hold page is the escape route. An upgrade already
+   * ends in the KHQR modal, which is its own confirmation.
+   */
+  function requestPlanChange(plan: PlanOut) {
+    const isDowngrade = plan.monthly_fee_cents < currentPriceCents;
+    // An open invoice blocks a purchase. A *current-period* debt blocks a paid downgrade
+    // too; a renewal invoice for a future window does not (the scheduler withdraws it).
+    // An upgrade with a scheduled change skips this pre-check because the server cancels
+    // the schedule (and its invoice) before the purchase; paying that invoice instead
+    // would buy a plan the merchant is leaving.
+    const blockedByInvoice =
+      !isFrozen &&
+      plan.monthly_fee_cents > 0 &&
+      outstanding !== null &&
+      (isDowngrade ? outstandingIsCurrent : !hasScheduledChange);
+    if (blockedByInvoice) {
+      void openInvoicePayment(outstanding);
+      return;
+    }
+    if (isDowngrade) {
+      setConfirmPlan(plan);
+      return;
+    }
+    void handleChangePlan(plan.code);
   }
 
   /**
@@ -725,6 +754,8 @@ export default function BillingPage() {
           notify("Payment received — your plan is now active.");
           await loadSubscription();
           await loadInvoices();
+          // Settling a lapsed invoice lifts the billing hold in the same transaction.
+          refreshSession();
           // Keep the sidebar plan card in sync (it is owned by the dashboard layout).
           window.dispatchEvent(new Event("chmabapay:plan-changed"));
         }
@@ -734,7 +765,7 @@ export default function BillingPage() {
       }
     }, 1500);
     return () => clearInterval(id);
-  }, [khqr, payIsTerminal, notify, loadSubscription, loadInvoices]);
+  }, [khqr, payIsTerminal, notify, loadSubscription, loadInvoices, refreshSession]);
 
   // ABA's window is short (180s observed, and nothing extends it), so showing how much
   // is left is the difference between scanning now and coming back to a dead code.
@@ -755,20 +786,29 @@ export default function BillingPage() {
   );
 
   // Resolve the active plan purely from API data (no hardcoded plan order).
-  const currentCode =
-    currentPlan?.code ?? subscription?.plan_code ?? "";
-  const freePlan = orderedPlans.find((p) => p.monthly_fee_cents === 0);
-  const effectiveCurrentCode = currentCode || freePlan?.code || "";
+  //
+  // An empty code means "no subscription row", which is not the same as Free. The freeze
+  // recovery path retires the live subscription while the chosen plan waits as `pending`, and
+  // the hold panel below tells that merchant to "Choose Free" — treating Free as current there
+  // disabled the only button that gets them out. Free is current only when the API says so.
+  const currentCode = currentPlan?.code ?? subscription?.plan_code ?? "";
   const currentPriceCents =
     currentPlan?.monthly_fee_cents ??
-    orderedPlans.find((p) => p.code === effectiveCurrentCode)?.monthly_fee_cents ??
+    orderedPlans.find((p) => p.code === currentCode)?.monthly_fee_cents ??
     0;
+  const hasScheduledChange = scheduledPlan !== null;
+  // The instant the paid coverage ends, which is also when a scheduled change lands.
+  const planChangeAt = currentPeriodEnd ?? subscription?.next_billing_at ?? null;
 
   const limit = currentPlan?.base_payments_included ?? 0;
+  // Keep the fraction. Rounding to whole percent is invisible on a 1,000,000-payment
+  // allowance: 5 payments rounded to 0% while the track read as a full bar. The label
+  // carries the exact figure, and the bar is allowed to be almost empty when it is.
   const usagePct =
     limit > 0 && usedThisMonth !== null
-      ? Math.min(100, Math.round((usedThisMonth / limit) * 100))
+      ? Math.min(100, (usedThisMonth / limit) * 100)
       : 0;
+  const usageWarn = usagePct >= 80;
 
   /**
    * Whether the usage bar needs the deferral explained to it.
@@ -785,12 +825,30 @@ export default function BillingPage() {
     usedThisMonth !== null &&
     usedThisMonth >= limit;
 
+  // Clamp rather than reset: a reload that removes rows (a void, say) should not leave the
+  // table pointing at a page that no longer exists.
+  const invoicePageCount = Math.max(1, Math.ceil(invoices.length / INVOICES_PER_PAGE));
+  const safeInvoicePage = Math.min(invoicePage, invoicePageCount - 1);
+  const visibleInvoices = invoices.slice(
+    safeInvoicePage * INVOICES_PER_PAGE,
+    safeInvoicePage * INVOICES_PER_PAGE + INVOICES_PER_PAGE,
+  );
+  const firstInvoiceShown = invoices.length === 0 ? 0 : safeInvoicePage * INVOICES_PER_PAGE + 1;
+  const lastInvoiceShown = Math.min(
+    invoices.length,
+    (safeInvoicePage + 1) * INVOICES_PER_PAGE,
+  );
+
   const renewalText = (() => {
     if (subscription?.status === "trial" && subscription.trial_ends_at) {
       return `Trial ends ${formatDate(subscription.trial_ends_at)}`;
     }
-    if (subscription?.next_billing_at) {
-      return `Renews ${formatDate(subscription.next_billing_at)}`;
+    // `current_period_end` is the API's documented coverage field, top-level so the card
+    // reads the same thing whether or not a subscription row accompanies it. The row's
+    // `next_billing_at` is the fallback for an older response.
+    const periodEnd = currentPeriodEnd ?? subscription?.next_billing_at;
+    if (periodEnd) {
+      return `Renews ${formatDate(periodEnd)}`;
     }
     return "No renewal scheduled";
   })();
@@ -810,10 +868,36 @@ export default function BillingPage() {
     if (id !== null && id !== undefined) {
       return invoices.find((inv) => Number(inv.id) === Number(id)) ?? null;
     }
-    return invoices.find((inv) => inv.status !== "paid" && !inv.voided_at) ?? null;
+    // Mirrors the server's `UNPAID_STATUSES`: `open` plus the pre-migration spellings.
+    // A `void` invoice is not a debt — it is the historical record of one.
+    return (
+      invoices.find((inv) =>
+        ["open", "draft", "issued"].includes((inv.status ?? "").toLowerCase()),
+      ) ?? null
+    );
   }, [invoices, subscription]);
 
+  // A debt for a window already in force cannot be scheduled away; a renewal invoice for
+  // a future window can. The confirmation copy turns on this distinction.
+  const outstandingIsCurrent =
+    outstanding !== null &&
+    (!outstanding.period_start ||
+      new Date(outstanding.period_start).getTime() <= Date.now());
+  const changeDateLabel = planChangeAt
+    ? formatDate(planChangeAt)
+    : "the end of the current period";
+
   const isFrozen = profile?.status === "restricted";
+
+  // Whether the confirmation should promise a scheduled change or an immediate one. It
+  // matches `change_plan`'s own gate: no paid time left, a frozen account, or Free chosen
+  // to write off a current-period debt all apply now.
+  const confirmIsScheduled =
+    confirmPlan !== null &&
+    !isFrozen &&
+    !(confirmPlan.monthly_fee_cents === 0 && outstandingIsCurrent) &&
+    planChangeAt !== null &&
+    new Date(planChangeAt).getTime() > Date.now();
   const heldStores = useMemo(
     () => stores.filter((s) => s.billing_suspended_at !== null),
     [stores],
@@ -993,12 +1077,18 @@ export default function BillingPage() {
           <div className="bill-current">
             <div className="bill-current-plan">
               <div className="bill-current-name">
-                {currentPlan?.name ?? "Free"}
+                {currentPlan?.name ?? subscription?.plan_name ?? "No plan"}
               </div>
               <div className="bill-current-meta">
                 <span className={subPill.className}>{subPill.label}</span>
                 <span className="bill-current-renewal">{renewalText}</span>
               </div>
+              {scheduledPlan && (
+                <p className="bill-usage-note">
+                  Changes to {scheduledPlan.name} on {formatDate(scheduledAt)}. You keep{" "}
+                  {currentPlan?.name ?? "your current plan"} until then.
+                </p>
+              )}
             </div>
 
             {limit > 0 && (
@@ -1014,7 +1104,7 @@ export default function BillingPage() {
                 </div>
                 <div className="cp-plan-bar">
                   <progress
-                    className="cp-plan-fill"
+                    className={`cp-plan-fill${usageWarn ? " cp-plan-fill-warn" : ""}`}
                     max={100}
                     value={usagePct}
                     aria-label="Monthly payment quota used"
@@ -1059,73 +1149,106 @@ export default function BillingPage() {
               </div>
             </div>
           ) : (
-            <div className="bill-grid">
-              {orderedPlans.map((plan) => {
-                const isCurrent = plan.code === effectiveCurrentCode;
-                const isUpgrade = plan.monthly_fee_cents > currentPriceCents;
-                const busy = changingPlanCode === plan.code;
-                const price = priceParts(plan.monthly_fee_cents);
+            <>
+              <div className="bill-grid">
+                {orderedPlans.map((plan) => {
+                  const isCurrent = currentCode !== "" && plan.code === currentCode;
+                  const isUpgrade = plan.monthly_fee_cents > currentPriceCents;
+                  const isScheduledTarget = scheduledPlan?.code === plan.code;
+                  const keepCurrent = isCurrent && hasScheduledChange;
+                  const busy = changingPlanCode === plan.code;
+                  const price = priceParts(plan.monthly_fee_cents);
 
-                let ctaText = isUpgrade
-                  ? `Upgrade to ${plan.name}`
-                  : `Switch to ${plan.name}`;
-                let ctaClass = isUpgrade
-                  ? "dash-btn-primary"
-                  : "dash-btn-secondary";
-                if (isCurrent) {
-                  ctaText = "Current plan";
-                  ctaClass = "dash-btn-secondary";
-                }
+                  let ctaText = isUpgrade
+                    ? `Upgrade to ${plan.name}`
+                    : `Switch to ${plan.name}`;
+                  let ctaClass = isUpgrade
+                    ? "dash-btn-primary"
+                    : "dash-btn-secondary";
+                  if (isCurrent) {
+                    ctaText = keepCurrent ? `Keep ${plan.name}` : "Current plan";
+                    ctaClass = "dash-btn-secondary";
+                  } else if (isScheduledTarget) {
+                    ctaText = `Scheduled for ${formatDate(scheduledAt)}`;
+                    ctaClass = "dash-btn-secondary";
+                  }
 
-                return (
-                  <article
-                    key={plan.code}
-                    className={`bill-card${isCurrent ? " bill-card-current" : ""}`}
-                  >
-                    {isCurrent && (
-                      <span className="bill-card-badge">Current plan</span>
-                    )}
-
-                    <div className="bill-card-name">{plan.name}</div>
-                    <div className="bill-card-price">
-                      {price.amount}
-                      <span>{price.period}</span>
-                    </div>
-                    <div className="bill-card-caption">
-                      {plan.tagline ||
-                        (plan.monthly_fee_cents === 0
-                          ? "Free forever"
-                          : "Billed monthly")}
-                    </div>
-
-                    <div className="bill-card-divider" />
-
-                    <ul className="bill-card-features">
-                      {featuresFor(plan).map((f) => (
-                        <li
-                          key={f.label}
-                          className={f.on ? undefined : "bill-feature-off"}
-                        >
-                          <span className="bill-feature-mark">
-                            {f.on ? "✓" : "✕"}
-                          </span>
-                          <span>{f.label}</span>
-                        </li>
-                      ))}
-                    </ul>
-
-                    <button
-                      type="button"
-                      className={`dash-btn ${ctaClass} bill-card-cta`}
-                      disabled={isCurrent || busy}
-                      onClick={() => handleChangePlan(plan.code)}
+                  return (
+                    <article
+                      key={plan.code}
+                      className={`bill-card${isCurrent ? " bill-card-current" : ""}`}
                     >
-                      {busy ? "Updating…" : ctaText}
-                    </button>
-                  </article>
-                );
-              })}
-            </div>
+                      {isCurrent ? (
+                        <span className="bill-card-badge">Current plan</span>
+                      ) : isScheduledTarget ? (
+                        <span className="bill-card-badge bill-card-badge-featured">
+                          Scheduled
+                        </span>
+                      ) : plan.is_featured ? (
+                        <span className="bill-card-badge bill-card-badge-featured">
+                          Most popular
+                        </span>
+                      ) : null}
+
+                      <div className="bill-card-name">{plan.name}</div>
+                      <div className="bill-card-price">
+                        {price.amount}
+                        <span>{price.period}</span>
+                      </div>
+                      <div className="bill-card-caption">
+                        {plan.tagline ||
+                          (plan.monthly_fee_cents === 0
+                            ? "Free forever"
+                            : "Billed monthly")}
+                      </div>
+                      {isScheduledTarget && (
+                        <div className="bill-card-scheduled">
+                          Starts {formatDate(scheduledAt)}
+                        </div>
+                      )}
+
+                      <div className="bill-card-divider" />
+
+                      <ul className="bill-card-features">
+                        {planFeatures(plan).map((f) => (
+                          <li
+                            key={f.label}
+                            className={f.on ? undefined : "bill-feature-off"}
+                          >
+                            <span className="bill-feature-mark">
+                              {f.on ? "✓" : "✕"}
+                            </span>
+                            <span>{f.label}</span>
+                          </li>
+                        ))}
+                      </ul>
+
+                      <button
+                        type="button"
+                        className={`dash-btn ${ctaClass} bill-card-cta`}
+                        disabled={
+                          changingPlanCode !== null ||
+                          (isCurrent && !keepCurrent) ||
+                          isScheduledTarget
+                        }
+                        onClick={() => {
+                          if (keepCurrent) {
+                            void handleChangePlan(plan.code);
+                            return;
+                          }
+                          requestPlanChange(plan);
+                        }}
+                      >
+                        {busy ? "Updating…" : ctaText}
+                      </button>
+                    </article>
+                  );
+                })}
+              </div>
+              <p className="bill-shared-features">
+                Every plan includes webhook signing and CSV report export.
+              </p>
+            </>
           )}
         </div>
       </section>
@@ -1157,58 +1280,194 @@ export default function BillingPage() {
             </div>
           </div>
         ) : (
-          <table className="dash-table">
-            <thead>
-              <tr>
-                <th>Period</th>
-                <th>Status</th>
-                <th>Due</th>
-                <th>Base fee</th>
-                <th>Overage</th>
-                <th>Total due</th>
-                <th>Paid at</th>
-                <th>Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              {invoices.map((inv) => {
-                const pill = invoicePill(inv);
-                // Everything except a settled invoice is payable. A `void` one included, on
-                // purpose: settling it is the reinstatement path, and the API refuses only `paid`.
-                const payable = inv.status !== "paid";
-                return (
-                  <tr key={String(inv.id)}>
-                    <td>{inv.period_month || inv.period || "—"}</td>
-                    <td>
-                      <span className={pill.className}>{pill.label}</span>
-                    </td>
-                    <td>{formatDate(inv.due_at)}</td>
-                    <td>{inv.base_fee_formatted || "$0.00"}</td>
-                    <td>{inv.overage_fee_formatted || "$0.00"}</td>
-                    <td>{inv.total_due_formatted || "$0.00"}</td>
-                    <td>{formatDate(inv.paid_at)}</td>
-                    <td>
-                      {payable ? (
-                        <button
-                          type="button"
-                          className="dash-btn dash-btn-secondary dash-btn-sm"
-                          onClick={() => void openInvoicePayment(inv)}
-                        >
-                          Pay with KHQR
-                        </button>
-                      ) : (
-                        <span className="dash-badge dash-badge-muted">
-                          No action
-                        </span>
-                      )}
-                    </td>
+          <>
+            <div className="dash-table-wrap">
+              <table className="dash-table">
+                <thead>
+                  <tr>
+                    <th>Period</th>
+                    <th>Status</th>
+                    <th>Due</th>
+                    <th>Base fee</th>
+                    <th>Overage</th>
+                    <th>Total due</th>
+                    <th>Paid at</th>
+                    <th>Actions</th>
                   </tr>
-                );
-              })}
-            </tbody>
-          </table>
+                </thead>
+                <tbody>
+                  {visibleInvoices.map((inv) => {
+                    const pill = invoicePill(inv);
+                    // Everything except a settled invoice is payable. A `void` one included, on
+                    // purpose: settling it is the reinstatement path, and the API refuses only `paid`.
+                    const payable = inv.status !== "paid";
+                    return (
+                      <tr key={String(inv.id)}>
+                        <td>
+                          {inv.period_month || inv.period || "—"}
+                          {inv.period_start && inv.period_end && (
+                            <span className="bill-period-sub">
+                              {formatDate(inv.period_start)} –{" "}
+                              {formatDate(inv.period_end)}
+                            </span>
+                          )}
+                        </td>
+                        <td>
+                          <span className={pill.className}>{pill.label}</span>
+                        </td>
+                        <td>{formatDate(inv.due_at)}</td>
+                        <td>{inv.base_fee_formatted || "$0.00"}</td>
+                        <td>{inv.overage_fee_formatted || "$0.00"}</td>
+                        <td>{inv.total_due_formatted || "$0.00"}</td>
+                        <td>{formatDate(inv.paid_at)}</td>
+                        <td>
+                          {payable ? (
+                            <button
+                              type="button"
+                              className="dash-btn dash-btn-secondary dash-btn-sm"
+                              onClick={() => void openInvoicePayment(inv)}
+                            >
+                              Pay with KHQR
+                            </button>
+                          ) : (
+                            <span className="dash-badge dash-badge-muted">
+                              No action
+                            </span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            {invoicePageCount > 1 && (
+              <div className="bill-pagination">
+                <span className="bill-pagination-count">
+                  {firstInvoiceShown}–{lastInvoiceShown} of {invoices.length}
+                </span>
+                <div className="bill-pagination-actions">
+                  <button
+                    type="button"
+                    className="dash-btn dash-btn-secondary dash-btn-sm"
+                    disabled={safeInvoicePage === 0}
+                    onClick={() => setInvoicePage(safeInvoicePage - 1)}
+                  >
+                    Newer
+                  </button>
+                  <button
+                    type="button"
+                    className="dash-btn dash-btn-secondary dash-btn-sm"
+                    disabled={safeInvoicePage >= invoicePageCount - 1}
+                    onClick={() => setInvoicePage(safeInvoicePage + 1)}
+                  >
+                    Older
+                  </button>
+                </div>
+              </div>
+            )}
+          </>
         )}
       </section>
+
+      {confirmPlan && (
+        <div
+          className="dash-modal-backdrop"
+          onClick={() => setConfirmPlan(null)}
+        >
+          <div
+            className="dash-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="confirm-plan-title"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="dash-modal-head">
+              <h3 className="dash-modal-title" id="confirm-plan-title">
+                {confirmIsScheduled
+                  ? `Schedule ${confirmPlan.name}?`
+                  : `Switch to ${confirmPlan.name}?`}
+              </h3>
+              <button
+                type="button"
+                className="dash-modal-close"
+                onClick={() => setConfirmPlan(null)}
+                aria-label="Close"
+              >
+                ×
+              </button>
+            </div>
+            <div className="dash-modal-body">
+              <div className="dash-hint">
+                {confirmIsScheduled ? (
+                  confirmPlan.monthly_fee_cents === 0 ? (
+                    <>
+                      Your {currentPlan?.name ?? "current"} plan stays in force until{" "}
+                      {changeDateLabel}. Then the account moves to Free, stores over the
+                      Free limit are suspended, and any unpaid renewal invoice is
+                      withdrawn. You keep every day you paid for.
+                    </>
+                  ) : (
+                    <>
+                      Your {currentPlan?.name ?? "current"} plan stays in force until{" "}
+                      {changeDateLabel}. Then the account moves to {confirmPlan.name}. The{" "}
+                      {confirmPlan.name} invoice is raised ahead of the change date and is
+                      due on it. You keep every day you paid for.
+                    </>
+                  )
+                ) : confirmPlan.monthly_fee_cents === 0 ? (
+                  <>
+                    Your {currentPlan?.name ?? "current"} plan ends now. Any unpaid
+                    invoice is withdrawn, the unused part of this period is not refunded,
+                    and stores over the {confirmPlan.name} limit are suspended.
+                  </>
+                ) : (
+                  <>
+                    Your {currentPlan?.name ?? "current"} plan is replaced when the{" "}
+                    {confirmPlan.name} invoice is paid, and the unused part of this period
+                    is not refunded.
+                  </>
+                )}
+              </div>
+              {confirmPlan.max_stores !== null &&
+                liveStores.length > confirmPlan.max_stores && (
+                  <div className="dash-warn">
+                    {liveStores.length - confirmPlan.max_stores} of your live stores
+                    will be suspended to fit the {confirmPlan.name} allowance
+                    {confirmIsScheduled
+                      ? ` when the change takes effect on ${changeDateLabel}`
+                      : ""}
+                    . They keep their links, keys and history, and you can bring them
+                    back later.
+                  </div>
+                )}
+              <div className="dash-toolbar bill-confirm-actions">
+                <button
+                  type="button"
+                  className="dash-btn dash-btn-secondary"
+                  onClick={() => setConfirmPlan(null)}
+                >
+                  Keep {currentPlan?.name ?? "current plan"}
+                </button>
+                <button
+                  type="button"
+                  className="dash-btn dash-btn-primary"
+                  onClick={() => {
+                    const code = confirmPlan.code;
+                    setConfirmPlan(null);
+                    void handleChangePlan(code);
+                  }}
+                >
+                  {confirmIsScheduled
+                    ? `Schedule ${confirmPlan.name} for ${changeDateLabel}`
+                    : `Switch to ${confirmPlan.name}`}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {payInvoice && (
         <InvoicePaymentModal

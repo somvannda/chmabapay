@@ -23,6 +23,7 @@ type Store = {
 
 /** Just the fields this page needs from an invoice, to name the amount that is owed. */
 type Invoice = {
+  id?: string | number;
   status?: string | null;
   voided_at?: string | null;
   total_due_formatted?: string | null;
@@ -30,6 +31,9 @@ type Invoice = {
 
 type SubscriptionResponse = {
   plan?: { max_stores?: number | null } | null;
+  // The invoice the hold is keyed on. The list is newest-first, so picking the first
+  // unpaid row could name a different invoice than the one the platform froze on.
+  outstanding_invoice_id?: number | null;
 };
 
 function formatDate(iso: string | null | undefined): string {
@@ -92,12 +96,15 @@ export default function DashboardStoresPage() {
         fetch("/api/v1/billing/subscription", { credentials: "include" }),
         fetch("/api/v1/billing/invoices", { credentials: "include" }),
       ]);
+      let outstandingId: number | null | undefined;
       if (subRes.ok) {
         const sub = (await subRes.json().catch(() => ({}))) as SubscriptionResponse;
         if (typeof sub?.plan?.max_stores === "number") {
           setAllowance(sub.plan.max_stores);
         }
+        outstandingId = sub?.outstanding_invoice_id;
       }
+
       if (!invRes.ok) return;
       const data = await invRes.json().catch(() => ({}));
       const items: Invoice[] = Array.isArray(data)
@@ -107,7 +114,12 @@ export default function DashboardStoresPage() {
           : Array.isArray(data?.items)
             ? data.items
             : [];
-      const unpaid = items.find((inv) => inv.status !== "paid" && !inv.voided_at);
+      const matched =
+        outstandingId !== null && outstandingId !== undefined
+          ? items.find((inv) => Number(inv.id) === Number(outstandingId))
+          : undefined;
+      const unpaid =
+        matched ?? items.find((inv) => inv.status !== "paid" && !inv.voided_at);
       if (unpaid?.total_due_formatted) setOwed(unpaid.total_due_formatted);
     } catch {
       // Deliberately silent. The amount is a courtesy here; the count and the link to the

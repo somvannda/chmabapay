@@ -32,6 +32,7 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from .. import audit, models
 from ..config import get_settings
@@ -46,6 +47,12 @@ CREDIT_PERIOD = timedelta(days=30)
 # A subscription that has been paid for but is not yet in force. Named because the
 # string is compared in two modules and a typo would silently grant a paid plan.
 SUBSCRIPTION_PENDING = "pending"
+
+# A cheaper plan chosen to take effect when the current paid window ends. It is *not* in
+# force (`_get_active_sub` reads trial/active only), so the merchant keeps every day they
+# paid for while the choice waits. The billing sweep raises the new plan's invoice in the
+# lead window and `apply_scheduled_changes` puts it in force at `next_billing_at`.
+SUBSCRIPTION_SCHEDULED = "scheduled"
 
 # Invoice statuses. `draft` and `issued` were both once written for "unpaid"; they are now
 # legacy *aliases* that are only ever read, because two names for one state is how the
@@ -308,6 +315,151 @@ async def find_open_invoice(
     return res.scalar_one_or_none()
 
 
+async def void_open_invoices(
+    session: AsyncSession, account_id: int, *, reason: str, now: datetime
+) -> list[models.PlanInvoice]:
+    """Retire every unpaid invoice on the account, recording why.
+
+    The reason is part of the record: "the merchant walked away" and "the platform never
+    should have billed this" are different stories a year later. Callers commit.
+    """
+    rows = list(
+        (
+            await session.execute(
+                select(models.PlanInvoice).where(
+                    models.PlanInvoice.account_id == account_id,
+                    models.PlanInvoice.status.in_(UNPAID_STATUSES),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for invoice in rows:
+        invoice.status = INVOICE_VOID
+        invoice.void_reason = reason
+        invoice.voided_at = now
+        invoice.updated_at = now
+    return rows
+
+
+async def get_scheduled_subscription(
+    session: AsyncSession, account_id: int
+) -> tuple[models.PlanSubscription | None, models.Plan | None]:
+    """The plan chosen to start at the current period's end, if any.
+
+    At most one should exist; the writer cancels the old choice before writing a new one.
+    Ordered newest-first so a race that somehow left two still gives the merchant the last
+    choice they made rather than an older one.
+    """
+    res = await session.execute(
+        select(models.PlanSubscription, models.Plan)
+        .join(models.Plan, models.Plan.id == models.PlanSubscription.plan_id)
+        .where(
+            models.PlanSubscription.account_id == account_id,
+            models.PlanSubscription.status == SUBSCRIPTION_SCHEDULED,
+        )
+        .order_by(models.PlanSubscription.id.desc())
+        .limit(1)
+    )
+    row = res.first()
+    if row is None:
+        return None, None
+    return row
+
+
+async def cancel_scheduled_changes(
+    session: AsyncSession, account_id: int, *, now: datetime
+) -> list[models.PlanSubscription]:
+    """Withdraw a scheduled downgrade, and the invoice already raised for it.
+
+    Called when the merchant keeps their current plan, replaces the choice with another,
+    or upgrades before the change fires. The invoice is voided as `superseded`, not paid:
+    it describes a window the merchant has just declined, so leaving it open would block
+    their next purchase (`find_open_invoice`).
+    """
+    rows = list(
+        (
+            await session.execute(
+                select(models.PlanSubscription).where(
+                    models.PlanSubscription.account_id == account_id,
+                    models.PlanSubscription.status == SUBSCRIPTION_SCHEDULED,
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for subscription in rows:
+        invoices = list(
+            (
+                await session.execute(
+                    select(models.PlanInvoice).where(
+                        models.PlanInvoice.subscription_id == subscription.id,
+                        models.PlanInvoice.status.in_(UNPAID_STATUSES),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for invoice in invoices:
+            invoice.status = INVOICE_VOID
+            invoice.void_reason = VOID_SUPERSEDED
+            invoice.voided_at = now
+            invoice.updated_at = now
+        subscription.status = "canceled"
+        subscription.canceled_at = now
+        subscription.updated_at = now
+    return rows
+
+
+async def cancel_pending_purchases(
+    session: AsyncSession, account_id: int, *, now: datetime
+) -> list[models.PlanSubscription]:
+    """Retire a parked purchase that a downgrade is replacing.
+
+    A merchant can choose a cheaper plan while an upgrade invoice is still open; that
+    purchase describes a plan they have now declined. The stale `pending` row would also
+    be the one `settle_invoice` activates if its code were paid, which is the last thing a
+    merchant who just downgraded expects.
+    """
+    rows = list(
+        (
+            await session.execute(
+                select(models.PlanSubscription).where(
+                    models.PlanSubscription.account_id == account_id,
+                    models.PlanSubscription.status == SUBSCRIPTION_PENDING,
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for subscription in rows:
+        invoices = list(
+            (
+                await session.execute(
+                    select(models.PlanInvoice).where(
+                        models.PlanInvoice.subscription_id == subscription.id,
+                        models.PlanInvoice.status.in_(UNPAID_STATUSES),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for invoice in invoices:
+            invoice.status = INVOICE_VOID
+            invoice.void_reason = VOID_SUPERSEDED
+            invoice.voided_at = now
+            invoice.updated_at = now
+        subscription.status = "canceled"
+        subscription.canceled_at = now
+        subscription.updated_at = now
+    return rows
+
+
 async def issue_invoice(
     session: AsyncSession,
     subscription: models.PlanSubscription,
@@ -414,6 +566,19 @@ async def issue_due_invoices(
         .exists()
     )
 
+    # A live subscription with a scheduled change is deliberately *not* renewed: the
+    # merchant has chosen a different plan for the window that is about to start, and
+    # billing the old one would charge for a plan they just left.
+    scheduled_row = aliased(models.PlanSubscription)
+    has_scheduled_change = (
+        select(scheduled_row.id)
+        .where(
+            scheduled_row.account_id == models.PlanSubscription.account_id,
+            scheduled_row.status == SUBSCRIPTION_SCHEDULED,
+        )
+        .exists()
+    )
+
     res = await session.execute(
         select(models.PlanSubscription, models.Plan)
         .join(models.Plan, models.Plan.id == models.PlanSubscription.plan_id)
@@ -422,11 +587,30 @@ async def issue_due_invoices(
             models.Plan.monthly_fee_cents > 0,
             models.PlanSubscription.next_billing_at <= moment + lead,
             ~already_claimed,
+            ~has_scheduled_change,
         )
         .order_by(models.PlanSubscription.next_billing_at)
         .limit(limit)
     )
-    due = res.all()
+    due = list(res.all())
+
+    # The chosen plan is billed in the same lead window, against the scheduled row (which
+    # is not `active` yet). This is what keeps payment prepaid: the merchant gets the
+    # invoice before the new period starts, and the old plan's renewal is suppressed above.
+    scheduled_res = await session.execute(
+        select(models.PlanSubscription, models.Plan)
+        .join(models.Plan, models.Plan.id == models.PlanSubscription.plan_id)
+        .where(
+            models.PlanSubscription.status == SUBSCRIPTION_SCHEDULED,
+            models.Plan.monthly_fee_cents > 0,
+            models.PlanSubscription.next_billing_at <= moment + lead,
+            ~already_claimed,
+        )
+        .order_by(models.PlanSubscription.next_billing_at)
+        .limit(limit)
+    )
+    scheduled_due = list(scheduled_res.all())
+    due.extend(scheduled_due)
 
     invoiced = 0
     nothing_to_bill = 0
@@ -458,6 +642,98 @@ async def issue_due_invoices(
         "invoices": invoiced,
         "nothing_to_bill": nothing_to_bill,
     }
+
+
+async def apply_scheduled_changes(
+    session: AsyncSession, *, now: datetime | None = None, limit: int = 500
+) -> dict[str, int]:
+    """Put each scheduled plan in force once its effective instant has arrived.
+
+    The effective instant is the old plan's `next_billing_at`, so the merchant keeps every
+    day they paid for. The new plan's invoice was raised in the lead window by
+    `issue_due_invoices`; if this runs without that sweep (a manual call, a worker that was
+    down for the whole window), the invoice is raised here first, so a paid plan can never
+    be granted for a window nobody billed.
+
+    An unpaid invoice does not block the switch. This is the same shape as a renewal: the
+    new period starts and the open invoice is what dunning acts on, instead of the merchant
+    being stranded between plans. The old row is canceled and the new one activated in one
+    transaction, because `_get_active_sub` must never see two.
+    """
+    moment = now or utcnow()
+    rows = list(
+        (
+            await session.execute(
+                select(models.PlanSubscription, models.Plan)
+                .join(models.Plan, models.Plan.id == models.PlanSubscription.plan_id)
+                .where(
+                    models.PlanSubscription.status == SUBSCRIPTION_SCHEDULED,
+                    models.PlanSubscription.next_billing_at <= moment,
+                )
+                .order_by(models.PlanSubscription.next_billing_at)
+                .limit(limit)
+            )
+        ).all()
+    )
+
+    applied = 0
+    raised: list[tuple[models.PlanInvoice, models.Plan]] = []
+    for subscription, plan in rows:
+        account = await session.get(models.Account, subscription.account_id)
+        period_start = subscription.next_billing_at
+
+        invoice = await find_invoice_for_window(session, subscription.id, period_start)
+        if invoice is None and plan.monthly_fee_cents > 0:
+            invoice, created = await issue_invoice(
+                session,
+                subscription,
+                plan,
+                period_start=period_start,
+                period_end=period_start + CREDIT_PERIOD,
+                due_at=period_start,
+            )
+            if invoice is not None and created:
+                raised.append((invoice, plan))
+
+        await retire_live_subscriptions(session, subscription.account_id, now=moment)
+        subscription.status = "active"
+        subscription.started_at = moment
+        subscription.updated_at = moment
+        period_end = as_utc(invoice.period_end) if invoice is not None else None
+        subscription.next_billing_at = period_end or (moment + CREDIT_PERIOD)
+
+        if account is not None:
+            # Putting any plan in force clears a billing freeze; an operator's suspension
+            # is untouched (`lift_billing_hold` only writes `restricted`).
+            lift_billing_hold(account)
+            if plan.monthly_fee_cents <= 0:
+                # Choosing Free is how an outstanding balance is resolved; the scheduled
+                # change carries that same meaning when it lands.
+                await void_open_invoices(
+                    session, account.id, reason=VOID_DOWNGRADED, now=moment
+                )
+
+            # Deferred import for the same cycle reason as `settle_invoice`: stores reaches
+            # payments, which imports this module.
+            from . import stores as stores_svc
+
+            await stores_svc.apply_store_cap(
+                session, account, max_stores=plan.max_stores
+            )
+
+        audit.record(
+            session,
+            actor=None,
+            action="plan.change_applied",
+            target_type="Account",
+            target_id=subscription.account_id,
+            details={"plan": plan.code, "subscription_id": subscription.id},
+        )
+        applied += 1
+
+    await session.commit()
+    await _announce_raised_invoices(session, raised)
+    return {"scheduled_applied": applied, "scheduled_invoices": len(raised)}
 
 
 async def _announce_raised_invoices(
@@ -1156,6 +1432,18 @@ async def settle_invoice(
         invoice.status = INVOICE_PAID
         invoice.paid_at = paid_at
         invoice.updated_at = now
+        return invoice
+
+    # A scheduled downgrade's invoice is paid *ahead* of the window it buys. Activating
+    # the row here would start the new plan early and burn the days the merchant kept;
+    # `apply_scheduled_changes` puts it in force at the boundary instead. The invoice is
+    # still marked paid, so the payment is recorded against the window it will buy.
+    if subscription.status == SUBSCRIPTION_SCHEDULED:
+        invoice.status = INVOICE_PAID
+        invoice.paid_at = paid_at
+        invoice.updated_at = now
+        if account is not None:
+            lift_billing_hold(account)
         return invoice
 
     due_at = as_utc(invoice.due_at)

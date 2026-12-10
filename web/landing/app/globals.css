@@ -4214,7 +4214,9 @@ body.dash-path-dashboard > .landing-footer {
 .cp-plan-bar {
   height: 6px;
   border-radius: var(--r-pill);
-  background: #eceaf4;
+  /* Theme-aware track. This was a hardcoded near-white, which on the dark palette
+     painted a full-width bright bar at 0% and read as "quota exhausted". */
+  background: rgb(var(--color-line));
   overflow: hidden;
 }
 /* The quota bar is a <progress> rather than a span carrying an inline width: an
@@ -5180,7 +5182,8 @@ body.dash-path-dashboard > .landing-footer {
   font-weight: 800;
   letter-spacing: -0.01em;
   color: var(--ink);
-  padding-right: 80px;
+  /* Room for the wider of the two corner badges ("Most popular"). */
+  padding-right: 110px;
 }
 .bill-card-price {
   display: flex;
@@ -5203,6 +5206,13 @@ body.dash-path-dashboard > .landing-footer {
   margin-top: var(--sp-1);
   font-size: var(--fs-13);
   color: var(--muted);
+}
+/* "Starts Dec 20, 2026" on the plan that is waiting for the period end. */
+.bill-card-scheduled {
+  margin-top: var(--sp-1);
+  font-size: var(--fs-12);
+  font-weight: 600;
+  color: var(--violet);
 }
 .bill-card-divider {
   height: 1px;
@@ -5239,6 +5249,47 @@ body.dash-path-dashboard > .landing-footer {
   margin-top: var(--sp-5);
   width: 100%;
   justify-content: center;
+}
+/* Stated once instead of repeated as a ✓ on every card: the capabilities are real, but
+   they are not what a tier adds. */
+.bill-shared-features {
+  margin: var(--sp-4) 0 0;
+  font-size: var(--fs-12);
+  color: var(--muted);
+  text-align: center;
+}
+/* The invoice's real window, under the month label. */
+.bill-period-sub {
+  display: block;
+  margin-top: 2px;
+  font-size: var(--fs-11);
+  color: var(--muted);
+}
+/* The downgrade confirmation reads left-to-right as "no, then yes". */
+.bill-confirm-actions {
+  justify-content: flex-end;
+  margin: var(--sp-5) 0 0;
+}
+/* The featured plan is only advertised when it is not already current. */
+.bill-card-badge-featured {
+  background: var(--ink);
+  color: var(--surface-card);
+}
+/* Invoice history paging. */
+.bill-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  margin-top: var(--sp-4);
+}
+.bill-pagination-count {
+  font-size: var(--fs-12);
+  color: var(--muted);
+}
+.bill-pagination-actions {
+  display: flex;
+  gap: var(--sp-2);
 }
 
 /* ---------- Billing: the hold notice and the slot chooser ---------- */

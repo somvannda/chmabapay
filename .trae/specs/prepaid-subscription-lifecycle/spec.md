@@ -91,7 +91,10 @@ and it is the reason Phase 3 exists.
 | `free` | `change-plan` to a paid tier | `pending` | invoice raised, `due_at = now`, nothing in force yet |
 | `pending` | settlement | `active` | `next_billing_at = period_end`; every other `trial`/`active` row canceled |
 | `pending` | abandoned 30d | `canceled` | invoice voided `superseded` |
-| `active` | `change-plan` to Free | `canceled` + `free` active | immediate — a downgrade must never wait on a payment |
+| `active` | `change-plan` to a cheaper plan (healthy) | `active` + `scheduled` | the paid plan stays in force; the chosen plan takes over at `next_billing_at` |
+| `scheduled` | boundary reached | `active` | every live row canceled, chosen plan active, store cap applied; paid targets were invoiced in the lead window |
+| `scheduled` | current plan reselected | `canceled` | the choice is withdrawn; any invoice for it voided `superseded` |
+| `active` | `change-plan` to Free (frozen, or current-period debt) | `canceled` + `free` active | immediate — the hold's escape route, and how a current debt is written off |
 | `active` | renewal settled | `active` | `next_billing_at = period_end`; the anniversary is preserved |
 | `active` | grace expired (`D+7`) | `active` — no transition | the *account* is frozen (`restricted`); the plan, the stores and the invoice are all left as they were (§7.2, D1) |
 | `canceled` | payment of a voided invoice | `canceled` + new `active` | fresh period from `paid_at` (§5.3 reinstatement) |
@@ -814,12 +817,13 @@ whether a payment link exists (`services/stores.py:290-309`) — the status fiel
 cannot overwrite each other, and "clear exactly what billing set" is one condition.
 
 **The cap applies on any drop in entitlement** — a chosen downgrade here, or a voluntary
-`change-plan`, which is self-serve and immediate (`routers/billing.py:200-224`). Without the
-rule, a Pro merchant could click downgrade-to-Free and keep all 50 stores running for free: the
-same free ride as not paying, reached through a menu instead of a lapse. One entitlement deserves
-one rule. The downgrade stays instant and frictionless — the existing principle that making a
-merchant wait to leave a paid plan would trap them on it is untouched, because the cap enforces
-the plan they chose rather than delaying the choice.
+`change-plan`. A healthy account's cheaper plan is parked for the end of its paid window
+(D15), so the cap lands at the same instant the new allowance does; a frozen account or
+Free chosen to write off a current debt still applies immediately. Without the rule, a Pro
+merchant could click downgrade-to-Free and keep all 50 stores running for free: the same free
+ride as not paying, reached through a menu instead of a lapse. One entitlement deserves one
+rule. The cap enforces the plan they chose rather than delaying the choice, so the merchant
+keeps every day they paid for without being trapped on the old plan.
 
 **Which resources survive, and letting the merchant choose.** The default is applied
 deterministically in the same transaction as the downgrade — the oldest `max_stores` stores — so
@@ -948,6 +952,7 @@ Tier offsets and the 30-day credit period stay module constants in
 | D12 | API access while frozen | **Refused wholesale** with `403 account_restricted`. A read-only API in a payment gateway is a half-state that invites silent failures in the merchant's own systems. |
 | D13 | Does a frozen account ever resolve itself | **No auto-resolution.** Freezing costs nothing, preserves the debt, and the merchant can return any month. Accepted cost: frozen accounts accumulate and will show up in support queues. |
 | D14 | Cap API keys and webhooks on a downgrade | **No — stores only.** A key is a credential rather than capacity: the store cap already stops it minting, so revoking keys adds no enforcement while breaking a live integration. Webhooks must keep delivering for payments that settle during the window (§7.6). |
+| D15 | When a chosen downgrade takes effect | **At the end of the paid window** for a healthy account, so no paid days are lost. Immediate for a frozen account (the hold's escape route) and for Free chosen to write off a current-period debt. Added after the initial spec; supersedes the "immediate" wording in §4.2 and §7.6. |
 
 ---
 

@@ -196,6 +196,12 @@ export type DashboardShellProps = {
   used: number;
   limit: number;
   resetsLabel?: string;
+  /**
+   * "Starter on Dec 20, 2026" when a cheaper plan is waiting for the current paid window
+   * to end. Shown in the persistent plan card so the merchant is not surprised when the
+   * plan changes without another visit to the billing page.
+   */
+  scheduledChangeLabel?: string | null;
   planLoaded?: boolean;
   onSignOut: () => void;
   signoutLoading?: boolean;
@@ -228,6 +234,7 @@ export function DashboardShell({
   used,
   limit,
   resetsLabel,
+  scheduledChangeLabel = null,
   planLoaded = false,
   onSignOut,
   signoutLoading = false,
@@ -374,6 +381,11 @@ export function DashboardShell({
                     </div>
                   </>
                 )}
+                {scheduledChangeLabel ? (
+                  <div className="mt-1.5 text-[9px] text-[#c4c5cd]">
+                    Changes to {scheduledChangeLabel}
+                  </div>
+                ) : null}
                 <Link
                   className="mt-2 inline-block text-[10px] font-bold text-[#9a9aa4] hover:text-white"
                   href="/dashboard/billing"

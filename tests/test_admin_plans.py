@@ -1180,6 +1180,165 @@ async def test_a_pending_subscription_is_visible_in_the_plan_panel(client):
     assert row["subscription_status"] == "pending"
 
 
+async def test_the_account_detail_names_a_scheduled_downgrade(client):
+    """Support and finance need to see a decided change before it lands."""
+    admin = await make_admin()
+    merchant = await make_account(email="sokha@chmaba.test", name="Sokha Cafe")
+    await seed_default_plans_via_session()
+    effective = datetime.now(UTC) + timedelta(days=10)
+
+    async with session_factory() as session:
+        plan_ids = {
+            code: (
+                await session.execute(
+                    select(models.Plan.id).where(models.Plan.code == code)
+                )
+            ).scalar_one()
+            for code in ("pro", "free")
+        }
+        session.add(
+            models.PlanSubscription(
+                account_id=merchant.id,
+                plan_id=plan_ids["pro"],
+                status="active",
+                started_at=datetime.now(UTC),
+                next_billing_at=effective,
+            )
+        )
+        session.add(
+            models.PlanSubscription(
+                account_id=merchant.id,
+                plan_id=plan_ids["free"],
+                status="scheduled",
+                next_billing_at=effective,
+            )
+        )
+        await session.commit()
+
+    await sign_in(client, admin.email, PASSWORD)
+    detail = (await client.get(f"/api/v1/admin/accounts/{merchant.id}")).json()
+
+    assert detail["plan"]["code"] == "pro"
+    assert detail["scheduled_change"]["plan_code"] == "free"
+    assert detail["scheduled_change"]["plan_name"] == "Free"
+    assert datetime.fromisoformat(
+        detail["scheduled_change"]["effective_at"]
+    ).replace(tzinfo=UTC) == effective
+
+
+async def test_assigning_a_plan_cancels_a_scheduled_downgrade(client):
+    """An operator's decision must not be undone by a queue the merchant left behind."""
+    admin = await make_admin()
+    merchant = await make_account(email="sokha@chmaba.test", name="Sokha Cafe")
+    await seed_default_plans_via_session()
+    effective = datetime.now(UTC) + timedelta(days=10)
+
+    async with session_factory() as session:
+        plan_ids = {
+            code: (
+                await session.execute(
+                    select(models.Plan.id).where(models.Plan.code == code)
+                )
+            ).scalar_one()
+            for code in ("pro", "free")
+        }
+        session.add(
+            models.PlanSubscription(
+                account_id=merchant.id,
+                plan_id=plan_ids["pro"],
+                status="active",
+                started_at=datetime.now(UTC),
+                next_billing_at=effective,
+            )
+        )
+        session.add(
+            models.PlanSubscription(
+                account_id=merchant.id,
+                plan_id=plan_ids["free"],
+                status="scheduled",
+                next_billing_at=effective,
+            )
+        )
+        await session.commit()
+
+    await sign_in(client, admin.email, PASSWORD)
+    res = await client.patch(
+        f"/api/v1/admin/accounts/{merchant.id}/plan",
+        json={"plan_code": "starter", "reason": "operator correction"},
+    )
+    assert res.status_code == 200, res.text
+
+    detail = (await client.get(f"/api/v1/admin/accounts/{merchant.id}")).json()
+    assert detail["plan"]["code"] == "starter"
+    assert detail["scheduled_change"] is None
+
+    async with session_factory() as session:
+        statuses = list(
+            (
+                await session.execute(
+                    select(models.PlanSubscription.status).where(
+                        models.PlanSubscription.account_id == merchant.id
+                    )
+                )
+            ).scalars()
+        )
+    assert "scheduled" not in statuses
+
+
+async def test_assigning_a_smaller_plan_applies_the_store_cap(client):
+    """The cap is a property of the plan, however the account arrived on it."""
+    admin = await make_admin()
+    merchant = await make_account(email="sokha@chmaba.test", name="Sokha Cafe")
+    await seed_default_plans_via_session()
+    for i in range(3):
+        await make_store(
+            merchant, name=f"Branch {i}", external_id=f"admin-cap-{i}"
+        )
+    await sign_in(client, admin.email, PASSWORD)
+
+    res = await client.patch(
+        f"/api/v1/admin/accounts/{merchant.id}/plan",
+        json={"plan_code": "free", "reason": "operator correction"},
+    )
+    assert res.status_code == 200, res.text
+
+    async with session_factory() as session:
+        rows = list(
+            (
+                await session.execute(
+                    select(models.Store)
+                    .where(models.Store.account_id == merchant.id)
+                    .order_by(models.Store.id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert [row.billing_suspended_at is not None for row in rows] == [
+        False,
+        True,
+        True,
+    ]
+
+    # And the symmetric half: a move up releases every hold.
+    res = await client.patch(
+        f"/api/v1/admin/accounts/{merchant.id}/plan",
+        json={"plan_code": "pro", "reason": "back to the paid tier"},
+    )
+    assert res.status_code == 200, res.text
+    async with session_factory() as session:
+        rows = list(
+            (
+                await session.execute(
+                    select(models.Store).where(models.Store.account_id == merchant.id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert all(row.billing_suspended_at is None for row in rows)
+
+
 async def test_an_active_plan_wins_over_a_pending_upgrade(client):
     """An account mid-upgrade still reports the plan it is *on*, not the one it wants."""
     admin = await make_admin()
