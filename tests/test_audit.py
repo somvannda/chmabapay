@@ -61,6 +61,11 @@ AUDITED: dict[tuple[str, str], tuple[str, ...]] = {
     ("patch", "/api/v1/stores/{public_id}"): ("store.updated", "store.link_set"),
     ("post", "/api/v1/stores/{public_id}/disable"): ("store.disabled",),
     ("post", "/api/v1/stores/{public_id}/enable"): ("store.enabled",),
+    # A re-check rewrites the link's verification and can be what makes a store
+    # `active` — a change to whether the store is advertised as able to take money,
+    # so it keeps the same "who pointed this store's payouts there, and who says the
+    # destination is real" answer as the link writes.
+    ("post", "/api/v1/stores/{public_id}/link/verify"): ("store.link_verified",),
     # Which of a merchant's stores stay live is a change to whether money can be taken, and the
     # row names both ids because the caller chose one store and the platform suspended another.
     ("post", "/api/v1/stores/{public_id}/activate"): ("store.slot_moved",),
@@ -435,6 +440,75 @@ async def test_store_mutations_are_recorded(client):
     assert written["store.disabled"].actor_account_id == account.id
     assert written["store.enabled"].details == {"name": "Renamed", "status": "draft"}
     assert len(await rows("store.enabled")) == 1
+
+
+async def test_a_recheck_is_recorded_even_when_it_changes_nothing_but_a_verdict(
+    client, monkeypatch
+):
+    """The re-check is what can make a store live, so it names its own action.
+
+    The row carries the verdict rather than only the fact that somebody clicked: the
+    question the trail exists to answer is "who said this destination was real", and
+    `unverified` is an answer worth keeping.
+    """
+    from chmabapay.services import payway_parser
+
+    async def unconfirmed(raw_link: str, *, timeout: float = 6.0):
+        return payway_parser.PayWayLinkCheck(
+            outcome="inconclusive",
+            slug=payway_parser._extract_slug(raw_link),
+            detail="stubbed",
+        )
+
+    monkeypatch.setattr(payway_parser, "verify_link", unconfirmed)
+
+    account = await make_account()
+    raw_key, _ = await make_key(account)
+    headers = bearer(raw_key)
+    created = await client.post(
+        "/api/v1/stores",
+        json={
+            "name": "Unchecked",
+            "link": {
+                "raw_link": "https://link.payway.com.kh/ABAPAYpe518710Y",
+                "merchant_account_id": "ABAPAYpe518710Y",
+            },
+        },
+        headers=headers,
+    )
+    assert created.status_code == 201, created.text
+    assert created.json()["status"] == "draft"
+
+    async def confirmed(raw_link: str, *, timeout: float = 6.0):
+        return payway_parser.PayWayLinkCheck(
+            outcome="ok",
+            slug=payway_parser._extract_slug(raw_link),
+            merchant_name="Sokha Cafe",
+        )
+
+    monkeypatch.setattr(payway_parser, "verify_link", confirmed)
+    recheck = await client.post(
+        f"/api/v1/stores/{created.json()['id']}/link/verify", headers=headers
+    )
+    assert recheck.status_code == 200, recheck.text
+    assert recheck.json()["status"] == "active"
+
+    entries = await rows("store.link_verified")
+    assert len(entries) == 1
+    assert entries[0].details == {
+        "currency": "USD",
+        "verification": "verified",
+        "previous": "unverified",
+    }
+    assert entries[0].actor_account_id == account.id
+    assert entries[0].target_type == "Store"
+
+    # The same verdict again changes nothing, so the trail does not grow with it.
+    again = await client.post(
+        f"/api/v1/stores/{created.json()['id']}/link/verify", headers=headers
+    )
+    assert again.status_code == 200, again.text
+    assert len(await rows("store.link_verified")) == 1
 
 
 async def test_an_empty_store_patch_is_not_recorded(client):

@@ -18,12 +18,20 @@ type StoreLink = {
   merchant_account_id?: string | null;
   merchant_name?: string | null;
   currency?: string | null;
+  // The result of the last check against ABA PayWay: `verified` when ABA confirmed
+  // the slug, `unverified` when the check could not be completed. Only a confirmed
+  // link makes the store `active`, which is why this is shown to the merchant.
+  verification?: string | null;
   [k: string]: unknown;
 };
 
 type StoreSettings = {
   id: string;
   name?: string;
+  // `draft` until a link is confirmed, `active` once it is, `disabled` when someone
+  // stopped it. Shown beside the link panel so the merchant sees the state the
+  // re-check changes.
+  status?: string;
   city?: string;
   external_id?: string | null;
   support_email?: string | null;
@@ -86,7 +94,15 @@ export default function StoreSettingsPage({
   // stores, so nobody loses sight of a destination that exists.
   const khrEnabled = process.env.NEXT_PUBLIC_ENABLE_KHR === "true";
   const [paywayUnsupported, setPaywayUnsupported] = useState(false);
+  // The links as the API last answered them. `verification` is the result of a probe
+  // rather than something the merchant sets, so it is read back after every write
+  // instead of being kept as a separate piece of state that could drift.
+  const [storedLinks, setStoredLinks] = useState<StoreLink[]>([]);
+  // Mirrors the store's `status` as the API last answered it, so the panel can say
+  // "draft" and then "active" when a re-check succeeds — without a page reload.
+  const [storeStatus, setStoreStatus] = useState<string | null>(null);
   const [plSaving, setPlSaving] = useState(false);
+  const [verifying, setVerifying] = useState(false);
   const [plSuccess, setPlSuccess] = useState<string | null>(null);
   const [plError, setPlError] = useState<string | null>(null);
 
@@ -96,6 +112,33 @@ export default function StoreSettingsPage({
   const [tgError, setTgError] = useState<string | null>(null);
   const [tgTestSending, setTgTestSending] = useState(false);
   const [tgTestResult, setTgTestResult] = useState<string | null>(null);
+
+  /**
+   * Write the API's answer back into the form and the stored copy.
+   *
+   * Both a save and a re-check answer with the whole store, so every path that holds a
+   * fresh answer goes through here — otherwise the panel could show a link whose
+   * verification state, or a store whose status, came from an answer since replaced.
+   */
+  const syncLinks = useCallback((data: StoreSettings) => {
+    const links = data.links ?? (data.link ? [data.link] : []);
+    const legacyUnsupported = links.some(
+      (candidate) => candidate?.link_type === "bakong_id",
+    );
+    setPaywayUnsupported(legacyUnsupported);
+    setStoredLinks(links);
+    setStoreStatus((data.status || "").toLowerCase() || null);
+    const linkFor = (wanted: "USD" | "KHR") =>
+      links.find(
+        (candidate) => (candidate?.currency || "").toUpperCase() === wanted,
+      ) ?? null;
+    const usd = linkFor("USD");
+    const khr = linkFor("KHR");
+    setUsdLink(legacyUnsupported ? "" : usd?.raw_link || "");
+    setUsdMerchantName(legacyUnsupported ? "" : usd?.merchant_name || "");
+    setKhrLink(legacyUnsupported ? "" : khr?.raw_link || "");
+    setKhrMerchantName(legacyUnsupported ? "" : khr?.merchant_name || "");
+  }, []);
 
   useEffect(() => {
     let alive = true;
@@ -126,21 +169,7 @@ export default function StoreSettingsPage({
           setFailureRedirect(data.redirect_failure_url || "");
           setLogoImageUrl(data.logo_image_url || "");
           setWhitelabelCss(data.whitelabel_css || "");
-          const links = data.links ?? (data.link ? [data.link] : []);
-          const legacyUnsupported = links.some(
-            (candidate) => candidate?.link_type === "bakong_id",
-          );
-          setPaywayUnsupported(legacyUnsupported);
-          const linkFor = (wanted: "USD" | "KHR") =>
-            links.find(
-              (candidate) => (candidate?.currency || "").toUpperCase() === wanted,
-            ) ?? null;
-          const usd = linkFor("USD");
-          const khr = linkFor("KHR");
-          setUsdLink(legacyUnsupported ? "" : usd?.raw_link || "");
-          setUsdMerchantName(legacyUnsupported ? "" : usd?.merchant_name || "");
-          setKhrLink(legacyUnsupported ? "" : khr?.raw_link || "");
-          setKhrMerchantName(legacyUnsupported ? "" : khr?.merchant_name || "");
+          syncLinks(data);
           setTelegramChatId(data.telegram_chat_id || "");
         }
       } catch (e) {
@@ -152,7 +181,7 @@ export default function StoreSettingsPage({
     return () => {
       alive = false;
     };
-  }, [publicId, reloadKey]);
+  }, [publicId, reloadKey, syncLinks]);
 
   useEffect(() => {
     if (storeSuccess) {
@@ -267,15 +296,56 @@ export default function StoreSettingsPage({
           // it and turns known codes into prose.
           throw new Error(await readApiError(res));
         }
-        setPlSuccess("Saved!");
+        // The answer carries the probe's verdict. Taking it here is what lets the panel
+        // say whether the link is confirmed instead of just "Saved!" — the two are
+        // different states, and only one of them makes the store live.
+        const saved = (await res.json()) as StoreSettings;
+        syncLinks(saved);
+        const unconfirmed = (saved.links ?? (saved.link ? [saved.link] : [])).some(
+          (candidate) => candidate?.verification === "unverified",
+        );
+        setPlSuccess(
+          unconfirmed
+            ? "Saved. ABA PayWay has not confirmed this link yet, so the store stays a draft — it still takes payments. Re-check it below in a moment."
+            : "Saved. ABA PayWay confirmed the link.",
+        );
       } catch (e) {
         setPlError(e instanceof Error ? e.message : String(e));
       } finally {
         setPlSaving(false);
       }
     },
-    [usdLink, usdMerchantName, khrLink, khrMerchantName, name, publicId],
+    [usdLink, usdMerchantName, khrLink, khrMerchantName, name, publicId, syncLinks],
   );
+
+  /** Re-check the link already on the store. No body: the destination is stored. */
+  const handleVerifyLink = useCallback(async () => {
+    setVerifying(true);
+    setPlError(null);
+    setPlSuccess(null);
+    setActionError(null);
+    try {
+      const res = await fetch(`/api/v1/stores/${publicId}/link/verify`, {
+        method: "POST",
+        credentials: "include",
+      });
+      if (!res.ok) throw new Error(await readApiError(res));
+      const data = (await res.json()) as StoreSettings;
+      syncLinks(data);
+      const unconfirmed = (data.links ?? (data.link ? [data.link] : [])).some(
+        (candidate) => candidate?.verification === "unverified",
+      );
+      setPlSuccess(
+        unconfirmed
+          ? "ABA PayWay still has not confirmed the link. It takes payments either way — try again in a moment."
+          : "ABA PayWay confirmed the link. This store is live.",
+      );
+    } catch (e) {
+      setPlError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setVerifying(false);
+    }
+  }, [publicId, syncLinks]);
 
   const handleTelegramSave = useCallback(
     async (e: React.FormEvent) => {
@@ -341,6 +411,25 @@ export default function StoreSettingsPage({
       return () => clearTimeout(id);
     }
   }, [tgTestResult]);
+
+  // What ABA PayWay last said about each destination, and whether the form has been
+  // edited since. A re-check probes the *stored* link, so it is only offered when the
+  // fields still match what is on the store — otherwise it would report on a link the
+  // merchant has already replaced on screen.
+  const storedFor = (wanted: "USD" | "KHR") =>
+    storedLinks.find(
+      (candidate) => (candidate?.currency || "").toUpperCase() === wanted,
+    ) ?? null;
+  const usdStored = storedFor("USD");
+  const khrStored = storedFor("KHR");
+  const usdVerification = usdStored?.verification ?? null;
+  const khrVerification = khrStored?.verification ?? null;
+  const hasStoredLink = storedLinks.length > 0 && !paywayUnsupported;
+  const linksEditedSinceCheck =
+    usdLink.trim() !== (usdStored?.raw_link || "").trim() ||
+    khrLink.trim() !== (khrStored?.raw_link || "").trim();
+  const anyLinkUnconfirmed =
+    usdVerification === "unverified" || khrVerification === "unverified";
 
   return (
     <div>
@@ -583,7 +672,16 @@ export default function StoreSettingsPage({
           </div>
 
           <div className="dash-panel">
-            <div className="dash-panel-title">Payment link</div>
+            <div className="dash-panel-title">
+              Payment link{" "}
+              {storeStatus === "active" ? (
+                <span className="dash-pill dash-pill-paid">active</span>
+              ) : storeStatus === "draft" ? (
+                <span className="dash-pill dash-pill-expired">draft</span>
+              ) : storeStatus === "disabled" ? (
+                <span className="dash-pill dash-pill-failed">disabled</span>
+              ) : null}
+            </div>
             <form className="dash-form" onSubmit={handlePaymentLinkSave}>
               {plSuccess && (
                 <div className="dash-form-alert dash-form-alert-success">
@@ -604,9 +702,28 @@ export default function StoreSettingsPage({
                 </div>
               )}
 
+              {anyLinkUnconfirmed && !paywayUnsupported && (
+                <div className="dash-warn">
+                  <strong>ABA PayWay has not confirmed this link.</strong> We
+                  could not check it when it was saved, so the store reads as a
+                  draft until one check succeeds. It still takes payments — use{" "}
+                  <em>Re-check link</em> below when ABA is reachable again.
+                </div>
+              )}
+
               <div className="dash-form-row">
                 <div className="dash-field">
-                  <label htmlFor="ss-payway-link-usd">USD link</label>
+                  <label htmlFor="ss-payway-link-usd">
+                    USD link{" "}
+                    {usdVerification === "verified" && (
+                      <span className="dash-pill dash-pill-paid">confirmed</span>
+                    )}
+                    {usdVerification === "unverified" && (
+                      <span className="dash-pill dash-pill-expired">
+                        not confirmed
+                      </span>
+                    )}
+                  </label>
                   <input
                     id="ss-payway-link-usd"
                     type="url"
@@ -638,7 +755,19 @@ export default function StoreSettingsPage({
                     <div className="dash-field">
                       <label htmlFor="ss-payway-link-khr">
                         KHR link{" "}
-                        <span className="dash-badge dash-badge-muted">optional</span>
+                        {khrVerification === "verified" ? (
+                          <span className="dash-pill dash-pill-paid">
+                            confirmed
+                          </span>
+                        ) : khrVerification === "unverified" ? (
+                          <span className="dash-pill dash-pill-expired">
+                            not confirmed
+                          </span>
+                        ) : (
+                          <span className="dash-badge dash-badge-muted">
+                            optional
+                          </span>
+                        )}
                       </label>
                       <input
                         id="ss-payway-link-khr"
@@ -675,6 +804,26 @@ export default function StoreSettingsPage({
                 ABA PayWay is the only supported payment destination. Payments are
                 created in the currency of the link they use.
               </div>
+
+              {hasStoredLink && (
+                <div>
+                  <button
+                    type="button"
+                    className="dash-btn dash-btn-secondary"
+                    onClick={handleVerifyLink}
+                    disabled={verifying || linksEditedSinceCheck}
+                  >
+                    {verifying ? "Checking…" : "Re-check link"}
+                  </button>
+                  {(linksEditedSinceCheck || anyLinkUnconfirmed) && (
+                    <div className="dash-hint">
+                      {linksEditedSinceCheck
+                        ? "Save your link changes first — the check runs against the link already on the store."
+                        : "Ask ABA PayWay to confirm the link already saved. A store stays a draft until one check succeeds, and this is that check."}
+                    </div>
+                  )}
+                </div>
+              )}
 
               <div>
                 <button

@@ -4,10 +4,24 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useMemo, useRef, useState } from "react";
 
+type StoreLinkInfo = {
+  link_type?: string | null;
+  currency?: string | null;
+  // The last answer from ABA PayWay. A link is checked once, when it is written, so
+  // this can stay `unverified` on a store that is otherwise perfectly configured.
+  verification?: string | null;
+  [k: string]: unknown;
+};
+
 type StoreInfo = {
   id: string;
   name: string;
   status?: string;
+  // The platform's billing hold, orthogonal to `status`: a held store can still read
+  // `active` and refuse every payment.
+  billing_suspended_at?: string | null;
+  link?: StoreLinkInfo | null;
+  links?: StoreLinkInfo[] | null;
   [k: string]: unknown;
 };
 
@@ -74,7 +88,10 @@ export default function StoreScopedLayout({
     return () => {
       alive = false;
     };
-  }, [publicId]);
+    // `pathname` too: the status can change on one tab (a re-check in Settings is what
+    // promotes a draft store) and the banner lives in this layout, which would
+    // otherwise keep describing the store as it was when the page first loaded.
+  }, [publicId, pathname]);
 
   useEffect(() => {
     let alive = true;
@@ -115,6 +132,67 @@ export default function StoreScopedLayout({
 
   const storeName = store?.name || "Store";
   const status = (store?.status || "").toLowerCase();
+
+  /**
+   * Why this store cannot take money, in the merchant's words.
+   *
+   * A `draft` badge alone tells them nothing actionable, which is how a store with a
+   * good link sits behind a DRAFT pill for weeks: the link is checked once, when it is
+   * saved, and a check that ABA could not complete leaves `unverified` behind. This
+   * banner is the same explanation the settings panel gives, placed where a merchant
+   * actually lands — the store's own page — so the next step is one click.
+   */
+  const links = store?.links ?? (store?.link ? [store.link] : []);
+  const linkIsLegacy = links.some((link) => link.link_type === "bakong_id");
+  const unconfirmed = links.filter((link) => link.verification === "unverified");
+  // On Settings the payment-link panel says all of this already, next to the button
+  // that acts on it. Repeating it here would put two warning boxes on one screen and
+  // leave the merchant choosing between them.
+  const showBanner = activeTab !== "settings";
+  const banner =
+    status === "disabled"
+      ? {
+          title: "This store is disabled.",
+          body: "Its payment links, API keys and webhooks are refusing. Enable it from the stores list when you want it live again.",
+          href: "/dashboard/stores",
+          cta: "Back to stores",
+        }
+      : store?.billing_suspended_at
+        ? {
+            title: "This store is on hold for billing.",
+            body: "Your plan covers fewer stores than this account has, so this one is paused until the invoice is settled or you pick the stores that stay live. Nothing has been deleted.",
+            href: "/dashboard/billing",
+            cta: "Resolve on billing",
+          }
+        : status === "draft"
+          ? links.length === 0
+            ? {
+                title: "This store has no payment link yet.",
+                body: "A store needs an ABA PayWay link before it can mint a code. Add yours and the store goes live.",
+                href: `${basePath}/settings`,
+                cta: "Add your ABA PayWay link",
+              }
+            : linkIsLegacy
+              ? {
+                  title: "This store's destination is no longer supported.",
+                  body: "It points at a Bakong account, which this platform no longer pays out to. Replace it with an ABA PayWay link and the store goes live.",
+                  href: `${basePath}/settings`,
+                  cta: "Replace the destination",
+                }
+              : unconfirmed.length > 0
+                ? {
+                    title: "ABA PayWay has not confirmed the payment link.",
+                    body: "The store stays a draft until one check succeeds — it still takes payments meanwhile. We re-check it automatically, and you can ask now with Re-check link in Settings.",
+                    href: `${basePath}/settings`,
+                    cta: "Finish setup",
+                  }
+                : {
+                    title: "This store is a draft.",
+                    body: "No destination is confirmed yet. Check the payment link in Settings.",
+                    href: `${basePath}/settings`,
+                    cta: "Open settings",
+                  }
+          : null;
 
   return (
     <div className="cp-store">
@@ -184,6 +262,20 @@ export default function StoreScopedLayout({
           </span>
         )}
       </div>
+
+      {banner && showBanner && (
+        <div className="dash-warn">
+          <strong>{banner.title}</strong> {banner.body}
+          <div className="dash-warn-cta-row">
+            <Link
+              className="dash-btn dash-btn-secondary dash-btn-sm"
+              href={banner.href}
+            >
+              {banner.cta}
+            </Link>
+          </div>
+        </div>
+      )}
 
       <nav className="cp-tabs" aria-label="Store sections">
         {STORE_TABS.map((tab) => {

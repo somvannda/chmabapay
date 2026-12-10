@@ -51,6 +51,7 @@ from .observability import ALERT_DELIVERY_FAILURES, ALERTS_RAISED
 from .services import telegram
 from .workers import Q_BILLING, Q_DETECTION, Q_EXPIRY, Q_RETENTION, Q_WEBHOOK
 from .workers.w6_billing_lifecycle import QUEUE as Q_LIFECYCLE
+from .workers.w7_link_verification import QUEUE as Q_LINKVERIFY
 
 log = logging.getLogger(__name__)
 
@@ -71,6 +72,7 @@ QUEUE_LABELS: dict[str, str] = {
     Q_EXPIRY: "Payment expiry sweep",
     Q_RETENTION: "Retention sweep",
     Q_LIFECYCLE: "Billing lifecycle",
+    Q_LINKVERIFY: "Payment-link re-check",
 }
 
 # What stops happening while this queue is not draining, in the terms the business
@@ -83,6 +85,7 @@ QUEUE_IMPACT: dict[str, str] = {
     Q_EXPIRY: "unpaid payment codes are not being expired",
     Q_RETENTION: "old data is not being pruned",
     Q_LIFECYCLE: "billing reminders and account freezes are not running",
+    Q_LINKVERIFY: "stores waiting on an ABA PayWay check are not going live",
 }
 
 _UNKNOWN_IMPACT = "work on this queue is not being processed"

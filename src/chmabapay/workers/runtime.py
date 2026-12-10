@@ -55,6 +55,12 @@ from .w6_billing_lifecycle import (
     reminder_heartbeat_job_payload,
 )
 from .w6_billing_lifecycle import QUEUE as Q_LIFECYCLE
+from .w7_link_verification import QUEUE as Q_LINKVERIFY
+from .w7_link_verification import (
+    LinkVerificationWorker,
+    link_reverify_heartbeat_dedup_key,
+    link_reverify_heartbeat_job_payload,
+)
 
 log = logging.getLogger(__name__)
 
@@ -68,6 +74,7 @@ def worker_registry() -> dict[str, Worker]:
         Q_EXPIRY: ExpirySweeperWorker(),
         Q_RETENTION: RetentionSweeperWorker(),
         Q_LIFECYCLE: BillingLifecycleWorker(),
+        Q_LINKVERIFY: LinkVerificationWorker(),
     }
 
 
@@ -139,6 +146,8 @@ def start_workers(transport: QueueTransport, stop: asyncio.Event) -> list[asynci
 #   - W3 Billing sweep hourly job, dedup per hour (invoice issuance is idempotent)
 #   - W6 Dunning clock hourly, two jobs deduped per hour: `remind` (record the tier the
 #     invoice has reached) and `enforce` (freeze past-grace accounts, expire parked purchases)
+#   - W7 Link re-check hourly: re-probe links that PayWay never confirmed, so a store
+#     created during an ABA outage leaves `draft` without anyone pressing retry
 #
 # NFR-2 compliance: this scheduler uses loop.call_at rescheduling, ZERO while
 # loops anywhere except QueueTransport.run_workers in workers/base.py (count=1).
@@ -210,6 +219,21 @@ async def _recurring_heartbeats(transport: QueueTransport, stop: asyncio.Event) 
             except Exception as exc:  # noqa: BLE001
                 log.debug("W6 %s heartbeat enqueue skip: %s", job_type, exc)
 
+    async def w7_tick() -> None:
+        """Re-probe links that were never confirmed, and lift the stores they hold
+        in draft. Cheap when nothing is pending: one indexed query."""
+        from .w7_link_verification import _now as _w7now
+
+        dedup_key = link_reverify_heartbeat_dedup_key(_w7now())
+        try:
+            await transport.enqueue(
+                Q_LINKVERIFY,
+                dedup_key=dedup_key,
+                payload=link_reverify_heartbeat_job_payload(),
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.debug("W7 heartbeat enqueue skip: %s", exc)
+
     async def w2_fallback_fanout(batch: int = 20) -> None:
         try:
             await transport.enqueue(
@@ -267,6 +291,9 @@ async def _recurring_heartbeats(transport: QueueTransport, stop: asyncio.Event) 
     # The dunning clock runs at the invoice clock's cadence: both are "how often the platform
     # looks at where a subscription sits", and one setting is one thing for an operator to tune.
     w6_interval = w3_interval
+    # A retry nobody asked for should not be the most frequent thing we do to ABA: five
+    # minutes is the floor even if an operator configures something smaller.
+    w7_interval = max(300.0, float(settings.link_reverify_interval_seconds or 3600.0))
 
     # Fire once immediately for warm-up.
     #
@@ -287,6 +314,9 @@ async def _recurring_heartbeats(transport: QueueTransport, stop: asyncio.Event) 
     # freezes an account, and a boot is the last moment at which a skipped hour is harmless.
     # Both halves are idempotent — one row per (invoice, tier), one status write per account.
     await w6_tick()
+    # W7 on boot too: a merchant who signed up while ABA was down should not wait an hour
+    # after a deploy for their store to go live. Re-probing a confirmed set costs no calls.
+    await w7_tick()
 
     # Recursive callback chains — stop flag checked each reschedule.
     def _schedule_w4() -> None:
@@ -373,6 +403,18 @@ async def _recurring_heartbeats(transport: QueueTransport, stop: asyncio.Event) 
 
         loop.create_task(_do())
 
+    def _schedule_w7() -> None:
+        if stop.is_set():
+            return
+
+        async def _do() -> None:
+            if stop.is_set():
+                return
+            await w7_tick()
+            loop.call_later(w7_interval, _schedule_w7)
+
+        loop.create_task(_do())
+
     # Prime the first reschedules.
     loop.call_later(w4_interval, _schedule_w4)
     loop.call_later(w2_interval, _schedule_w2)
@@ -381,6 +423,7 @@ async def _recurring_heartbeats(transport: QueueTransport, stop: asyncio.Event) 
     loop.call_later(w5_interval, _schedule_w5)
     loop.call_later(w3_interval, _schedule_w3)
     loop.call_later(w6_interval, _schedule_w6)
+    loop.call_later(w7_interval, _schedule_w7)
 
     # Block on stop.wait() until shutdown. This is a simple .wait(), no while loop.
     await stop.wait()

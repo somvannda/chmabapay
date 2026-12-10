@@ -447,7 +447,18 @@ export default function DashboardStoresPage() {
                               {bringingBackId === s.id ? "…" : "Bring back"}
                             </button>
                           ))}
-                        {(s.status || "").toLowerCase() === "disabled" ? (
+                        {(s.status || "").toLowerCase() === "draft" ? (
+                          // A draft store has no confirmed destination, so "Disable" is
+                          // not the next step — it would be a dead button on a store
+                          // that is not on. The one action that changes anything is
+                          // finishing setup, which lives on the link panel.
+                          <Link
+                            className="dash-btn dash-btn-primary dash-btn-sm"
+                            href={`/dashboard/${s.id}/settings`}
+                          >
+                            Finish setup
+                          </Link>
+                        ) : (s.status || "").toLowerCase() === "disabled" ? (
                           <button
                             type="button"
                             className="dash-btn dash-btn-secondary dash-btn-sm"
@@ -461,10 +472,7 @@ export default function DashboardStoresPage() {
                             type="button"
                             className="dash-btn dash-btn-danger dash-btn-sm"
                             onClick={() => handleDisable(s)}
-                            disabled={
-                              disablingId === s.id ||
-                              (s.status || "").toLowerCase() !== "active"
-                            }
+                            disabled={disablingId === s.id}
                           >
                             {disablingId === s.id ? "…" : "Disable"}
                           </button>

@@ -318,6 +318,18 @@ class Settings(BaseSettings):
     # W4 expiry batch size
     worker_w4_batch_limit: int = 500
 
+    # W7 the slow second look at a stored PayWay link.
+    #
+    # A link is verified once, where it is written. If PayWay was unreachable then, the
+    # store stays `draft` and nothing else looks again — so this pass re-probes links
+    # that are still unconfirmed and promotes the store when PayWay confirms. It is
+    # hourly because that is the shortest cadence a human would call "we tried again",
+    # and the cost is bounded by the batch size, not the interval: what decides the
+    # outbound call rate is how many links are sitting unconfirmed, which is normally
+    # none and never the whole book.
+    link_reverify_interval_seconds: float = 3600.0
+    link_reverify_batch_size: int = 25
+
     # W1 recurring fallback DB poll for missed jobs (safety-net; enqueue-on-write preferred)
     worker_w1_fallback_poll_seconds: float = 30.0
 
