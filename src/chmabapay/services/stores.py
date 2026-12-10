@@ -10,8 +10,9 @@ rows describe the rest of the mutation.
 
 from __future__ import annotations
 
+import logging
 import re
-from typing import NamedTuple
+from typing import Literal, NamedTuple, cast
 
 from fastapi import HTTPException
 from sqlalchemy import select
@@ -22,6 +23,8 @@ from ..config import get_settings
 from ..schemas import LinkCreate, LinkIn, StoreCreate, StorePatch, normalize_currency
 from . import payway_parser
 from .payments import gen_public_id
+
+log = logging.getLogger(__name__)
 
 
 def _link_details(payload: LinkIn | LinkCreate) -> dict:
@@ -479,6 +482,178 @@ async def enable_store(
     await session.commit()
     await session.refresh(store)
     return store
+
+
+async def _probe_and_record(
+    session: AsyncSession,
+    store: models.Store,
+    links: list[models.PaymentLink],
+    *,
+    actor: models.Account | None,
+) -> list[tuple[models.PaymentLink, str]]:
+    """Probe every link, then write the verdicts. Returns (link, verdict) pairs.
+
+    Every probe runs before any write: a store holding USD and KHR must not be
+    half-re-checked because PayWay refused the second one, and a refusal has to leave
+    the stored row exactly as it was. A verdict that matches what is already on file is
+    not written at all — the rule `update_store` follows for an empty PATCH — so a
+    retry cannot inflate the trail.
+
+    `actor` is the merchant on the retry button and None on the hourly sweep, where the
+    platform asked rather than a person.
+    """
+    results: list[tuple[models.PaymentLink, str]] = []
+    for link in links:
+        verification = await resolve_link(
+            LinkIn(
+                raw_link=link.raw_link,
+                merchant_account_id=link.merchant_account_id,
+                merchant_name=link.merchant_name,
+                # The column is `String(8)`, but every write goes through LinkCreate,
+                # which accepts only the two normalized codes — so this narrowing is a
+                # statement of the invariant rather than a hope about arbitrary rows.
+                currency=cast(Literal["USD", "KHR"], link.currency),
+            )
+        )
+        results.append((link, verification))
+
+    for link, verification in results:
+        if link.verification == verification:
+            continue
+        previous = link.verification
+        link.verification = verification
+        audit.record(
+            session,
+            actor=actor,
+            action="store.link_verified",
+            target_type="Store",
+            target_id=store.id,
+            details={
+                "currency": link.currency,
+                "verification": verification,
+                "previous": previous,
+            },
+        )
+    return results
+
+
+def _promote_when_confirmed(
+    store: models.Store, results: list[tuple[models.PaymentLink, str]]
+) -> bool:
+    """Lift a draft store once a destination is confirmed. Never the other way.
+
+    One confirmed destination is enough: a store holding USD and KHR is live as soon as
+    either settles, and `create_payment` refuses a currency it has no link for. An
+    `active` store is left alone, because "we could not check" is our problem and not a
+    reason to stop the merchant selling.
+    """
+    if store.status != models.STORE_DRAFT:
+        return False
+    if not any(verification == models.LINK_VERIFIED for _, verification in results):
+        return False
+    store.status = models.STORE_ACTIVE
+    return True
+
+
+async def verify_links(
+    session: AsyncSession, account: models.Account, store_public_id: str
+) -> models.Store:
+    """Re-check the store's stored links against PayWay, and promote it if confirmed.
+
+    Verification is settled once, where a link is written. When PayWay was unreachable
+    at that moment the link is stored `unverified` and the store stays `draft` — and
+    nothing used to look again, so a perfectly good destination could sit behind a
+    draft badge indefinitely while still taking payments. This is the retry that
+    merchant needed, without asking them to paste a link they already gave us.
+
+    No link is not an error: there is nothing to confirm, so the store comes back
+    exactly as it was.
+    """
+    store = await get_store(session, account, store_public_id)
+    if store.status == models.STORE_DISABLED:
+        # Same rule the other writes here follow: a disabled store is left alone until
+        # `enable_store` reverses the operator's or merchant's decision.
+        raise HTTPException(status_code=400, detail="store_disabled")
+
+    links = await load_links(session, store.id)
+    if not links:
+        return store
+
+    results = await _probe_and_record(session, store, links, actor=account)
+    _promote_when_confirmed(store, results)
+
+    await session.commit()
+    await session.refresh(store)
+    return store
+
+
+async def reverify_unconfirmed_links(
+    session: AsyncSession, *, limit: int = 25
+) -> dict[str, int]:
+    """The slow second look: re-probe links that were never confirmed.
+
+    A link is checked once, where it is written, so a store created during an ABA
+    outage keeps saying `draft` until somebody presses the retry button. This is the
+    pass that does not need them to: oldest-written link first, one bounded batch, so
+    an outage becomes a handful of retries instead of a poll loop.
+
+    Only what is actually unconfirmed is probed, and only stores that are not disabled
+    — a disabled store is left untouched until `enable`, exactly as on the write paths.
+    A refusal from PayWay (a slug it no longer knows) is logged and skipped rather than
+    written: the stored link stays as it was, and the next pass tries again.
+    """
+    rows = (
+        await session.execute(
+            select(models.PaymentLink.store_id)
+            .join(models.Store, models.Store.id == models.PaymentLink.store_id)
+            .where(
+                models.PaymentLink.verification == models.LINK_UNVERIFIED,
+                models.PaymentLink.link_type == models.LINK_ABA_PAYWAY,
+                models.Store.status != models.STORE_DISABLED,
+            )
+            # Oldest check first, so a store that has waited longest is next.
+            .order_by(models.PaymentLink.updated_at.asc(), models.PaymentLink.id.asc())
+            # At most one link per currency, so two rows per store at most; the extra
+            # rows are dropped after de-duplication and are what keeps the batch full.
+            .limit(limit * 2)
+        )
+    ).all()
+    store_ids = list(dict.fromkeys(row.store_id for row in rows))[:limit]
+
+    summary = {"checked": 0, "promoted": 0, "refused": 0, "failed": 0}
+    for store_id in store_ids:
+        store = await session.get(models.Store, store_id)
+        if store is None or store.status == models.STORE_DISABLED:
+            continue
+        links = await load_links(session, store.id)
+        if not links:
+            continue
+        try:
+            results = await _probe_and_record(session, store, links, actor=None)
+        except HTTPException as exc:
+            # PayWay no longer knows this link, or refuses its currency. Nothing is
+            # written, the sweep carries on with the next store, and the refusal is
+            # visible to an operator instead of silently retried forever.
+            summary["refused"] += 1
+            log.warning(
+                "re-check refused for store %s: %s", store.public_id, exc.detail
+            )
+            continue
+        except Exception:  # noqa: BLE001
+            # One store must not stop the pass: a bug in one probe would otherwise
+            # leave every later store unchecked until the next release.
+            summary["failed"] += 1
+            log.exception("re-check crashed for store %s", store.public_id)
+            continue
+
+        summary["checked"] += 1
+        if _promote_when_confirmed(store, results):
+            summary["promoted"] += 1
+        # Per store, so the outbound probes of the next store do not run inside this
+        # one's transaction.
+        await session.commit()
+
+    return summary
 
 
 async def apply_store_cap(

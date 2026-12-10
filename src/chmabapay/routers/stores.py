@@ -150,6 +150,23 @@ async def enable_store(
     return await _with_link(session, store)
 
 
+@router.post("/{public_id}/link/verify", response_model=schemas.StoreOut)
+async def verify_link(
+    public_id: str,
+    ctx: AuthContext = Depends(_require_store_manage),
+    session: AsyncSession = Depends(get_session),
+):
+    """Re-check the link already stored, and promote the store when PayWay confirms it.
+
+    A link is verified once, where it is written. If PayWay was unreachable then, the
+    store stayed `draft` and nothing looked again — this is that second look. Sends no
+    body: the destination is the one on the store, so the merchant never has to paste a
+    link they already gave us. A store with no link answers itself unchanged.
+    """
+    store = await svc.verify_links(session, ctx.account, public_id)
+    return await _with_link(session, store)
+
+
 class StoreSlotOut(BaseModel):
     """One slot swap: the store that came back, and the one that made room for it.
 

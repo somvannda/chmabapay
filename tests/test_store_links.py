@@ -8,6 +8,8 @@ can give, and what each one is allowed to do to a store.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 import httpx
 import pytest_asyncio
 from conftest import make_account, make_key
@@ -17,6 +19,13 @@ from chmabapay import models
 from chmabapay.db import session_factory
 from chmabapay.main import app
 from chmabapay.services import payway_parser
+from chmabapay.services import stores as store_svc
+from chmabapay.workers.job import Job
+from chmabapay.workers.w7_link_verification import (
+    LinkVerificationWorker,
+    link_reverify_heartbeat_dedup_key,
+    link_reverify_heartbeat_job_payload,
+)
 
 
 @pytest_asyncio.fixture
@@ -209,3 +218,315 @@ async def test_replacing_a_live_stores_link_does_not_downgrade_it(client, monkey
     assert res.status_code == 200, res.text
     assert res.json()["status"] == "active"
     assert (await link_row(created["id"])).verification == models.LINK_UNVERIFIED
+
+
+async def test_verify_promotes_a_store_whose_link_was_saved_unconfirmed(
+    client, monkeypatch
+):
+    """The retry that was missing.
+
+    A link written while PayWay was unreachable is stored `unverified` and the store
+    stays `draft`. Nothing used to look again, so a good destination could sit behind a
+    draft badge for good — while still taking payments. Verifying re-probes the link
+    already on the store and is what lifts it.
+    """
+    probe_returning(monkeypatch, "inconclusive")
+    _account, headers, payload = await _store_payload(client, PAYWAY_LINK)
+    created = (await client.post("/api/v1/stores", json=payload, headers=headers)).json()
+    assert created["status"] == "draft"
+    assert created["link"]["verification"] == models.LINK_UNVERIFIED
+
+    probe_returning(monkeypatch, "ok")
+    res = await client.post(
+        f"/api/v1/stores/{created['id']}/link/verify", headers=headers
+    )
+    assert res.status_code == 200, res.text
+    store = res.json()
+    assert store["status"] == "active"
+    assert store["link"]["verification"] == models.LINK_VERIFIED
+    assert (await link_row(created["id"])).verification == models.LINK_VERIFIED
+
+
+async def test_verify_is_a_no_op_on_a_store_with_no_link(client):
+    """Nothing to confirm is not a failure: the store answers itself, still a draft."""
+    account = await make_account()
+    raw_key, _ = await make_key(account)
+    headers = {"Authorization": f"Bearer {raw_key}"}
+    created = (
+        await client.post(
+            "/api/v1/stores", json={"name": "No Destination"}, headers=headers
+        )
+    ).json()
+    assert created["status"] == "draft"
+
+    res = await client.post(
+        f"/api/v1/stores/{created['id']}/link/verify", headers=headers
+    )
+    assert res.status_code == 200, res.text
+    assert res.json()["status"] == "draft"
+    assert res.json()["link"] is None
+
+
+async def test_verify_refuses_a_disabled_store(client, monkeypatch):
+    """Verify writes the link's state, so it follows the same rule as every other
+    write: a disabled store is left alone until `enable` reverses the decision."""
+    probe_returning(monkeypatch, "ok")
+    _account, headers, payload = await _store_payload(client, PAYWAY_LINK)
+    created = (await client.post("/api/v1/stores", json=payload, headers=headers)).json()
+    await client.post(f"/api/v1/stores/{created['id']}/disable", headers=headers)
+
+    res = await client.post(
+        f"/api/v1/stores/{created['id']}/link/verify", headers=headers
+    )
+    assert res.status_code == 400, res.text
+    assert res.json()["detail"] == "store_disabled"
+    assert (await link_row(created["id"])).verification == models.LINK_VERIFIED
+
+
+async def test_a_refused_verify_leaves_the_stored_link_alone(client, monkeypatch):
+    """A slug PayWay no longer knows is refused, and nothing is half-written."""
+    probe_returning(monkeypatch, "inconclusive")
+    account, headers, payload = await _store_payload(client, PAYWAY_LINK)
+    created = (await client.post("/api/v1/stores", json=payload, headers=headers)).json()
+    assert created["status"] == "draft"
+
+    probe_returning(monkeypatch, "not_found")
+    res = await client.post(
+        f"/api/v1/stores/{created['id']}/link/verify", headers=headers
+    )
+    assert res.status_code == 400, res.text
+    assert res.json()["detail"].startswith("payway_link_not_found:")
+
+    row = await link_row(created["id"])
+    assert row.verification == models.LINK_UNVERIFIED
+    assert row.raw_link == PAYWAY_LINK
+
+
+async def test_verify_does_not_take_a_live_store_offline(client, monkeypatch):
+    """A failed re-check is our problem, not a reason to stop selling."""
+    probe_returning(monkeypatch, "ok")
+    _account, headers, payload = await _store_payload(client, PAYWAY_LINK)
+    created = (await client.post("/api/v1/stores", json=payload, headers=headers)).json()
+    assert created["status"] == "active"
+
+    probe_returning(monkeypatch, "inconclusive")
+    res = await client.post(
+        f"/api/v1/stores/{created['id']}/link/verify", headers=headers
+    )
+    assert res.status_code == 200, res.text
+    assert res.json()["status"] == "active"
+    # The latest answer is recorded, because that is what a probe result is — but the
+    # store keeps taking payments.
+    assert res.json()["link"]["verification"] == models.LINK_UNVERIFIED
+
+
+# --------------------------------------------------------------------------- #
+# The sweep that does not need the merchant to press anything
+# --------------------------------------------------------------------------- #
+async def _store_status(public_id: str) -> str:
+    async with session_factory() as session:
+        return (
+            await session.execute(
+                select(models.Store.status).where(models.Store.public_id == public_id)
+            )
+        ).scalar_one()
+
+
+async def test_the_sweep_lifts_a_draft_whose_link_payway_now_answers_for(
+    client, monkeypatch
+):
+    """A store created while ABA was down goes live on its own, eventually.
+
+    This is the whole point of the sweep: the retry button exists, but nobody should
+    have to know to press it — least of all a merchant who gave us a valid link and was
+    told nothing was wrong with it.
+    """
+    probe_returning(monkeypatch, "inconclusive")
+    _account, headers, payload = await _store_payload(client, PAYWAY_LINK)
+    created = (await client.post("/api/v1/stores", json=payload, headers=headers)).json()
+    assert created["status"] == "draft"
+
+    probe_returning(monkeypatch, "ok")
+    async with session_factory() as session:
+        summary = await store_svc.reverify_unconfirmed_links(session)
+
+    assert summary == {"checked": 1, "promoted": 1, "refused": 0, "failed": 0}
+    assert await _store_status(created["id"]) == "active"
+    assert (await link_row(created["id"])).verification == models.LINK_VERIFIED
+    # Nobody pressed anything, so the row names the platform rather than a person.
+    async with session_factory() as session:
+        entry = (
+            await session.execute(
+                select(models.AuditLog).where(
+                    models.AuditLog.action == "store.link_verified"
+                )
+            )
+        ).scalar_one()
+    assert entry.actor_account_id is None
+
+
+async def test_the_sweep_is_bounded_by_its_batch(client, monkeypatch):
+    """One sweep is a fixed amount of outbound ABA traffic, whatever the backlog.
+
+    The backlog is the thing an outage creates, so an unbounded pass would answer an
+    ABA outage with a burst of calls to ABA.
+    """
+    probe_returning(monkeypatch, "inconclusive")
+    created = []
+    for index in range(2):
+        account = await make_account(
+            email=f"sweep{index}@chmaba.test", name=f"Sweep {index}"
+        )
+        raw_key, _ = await make_key(account)
+        headers = {"Authorization": f"Bearer {raw_key}"}
+        created.append(
+            (
+                await client.post(
+                    "/api/v1/stores",
+                    json={
+                        "name": f"Sweep store {index}",
+                        "link": {
+                            "raw_link": f"https://link.payway.com.kh/ABAPAYsweep{index}000",
+                            "merchant_account_id": f"ABAPAYsweep{index}000",
+                        },
+                    },
+                    headers=headers,
+                )
+            ).json()
+        )
+
+    probe_returning(monkeypatch, "ok")
+    async with session_factory() as session:
+        summary = await store_svc.reverify_unconfirmed_links(session, limit=1)
+
+    assert summary == {"checked": 1, "promoted": 1, "refused": 0, "failed": 0}
+    statuses = [await _store_status(store["id"]) for store in created]
+    assert sorted(statuses) == ["active", "draft"]
+
+
+async def test_the_sweep_only_probes_links_that_are_unconfirmed(client, monkeypatch):
+    """A confirmed link costs no outbound call and no audit row.
+
+    The sweep is unbounded in time, so what it must never do is re-probe the whole book
+    every hour: an ABA outage would become our poll loop.
+    """
+    calls: list[str] = []
+    probe_returning(monkeypatch, "ok", calls=calls)
+    _a, confirmed_headers, confirmed_payload = await _store_payload(
+        client, "https://link.payway.com.kh/ABAPAYconfirmed00"
+    )
+    confirmed = (
+        await client.post(
+            "/api/v1/stores", json=confirmed_payload, headers=confirmed_headers
+        )
+    ).json()
+    assert confirmed["status"] == "active"
+
+    probe_returning(monkeypatch, "inconclusive")
+    # A second account, because `_store_payload` always makes the same merchant.
+    other = await make_account(email="second@chmaba.test", name="Second")
+    raw_key, _ = await make_key(other)
+    draft_headers = {"Authorization": f"Bearer {raw_key}"}
+    draft = (
+        await client.post(
+            "/api/v1/stores",
+            json={
+                "name": "Second Store",
+                "link": {
+                    "raw_link": "https://link.payway.com.kh/ABAPAYunconfirmed0",
+                    "merchant_account_id": "ABAPAYunconfirmed0",
+                },
+            },
+            headers=draft_headers,
+        )
+    ).json()
+    assert draft["status"] == "draft"
+
+    calls.clear()
+    probe_returning(monkeypatch, "ok", calls=calls)
+    async with session_factory() as session:
+        summary = await store_svc.reverify_unconfirmed_links(session)
+
+    assert [call for call in calls] == ["https://link.payway.com.kh/ABAPAYunconfirmed0"]
+    assert summary["checked"] == 1
+    assert summary["promoted"] == 1
+    # The confirmed store's row is untouched, so there is no second audit entry for it.
+    async with session_factory() as session:
+        actions = (
+            (
+                await session.execute(
+                    select(models.AuditLog.action).where(
+                        models.AuditLog.action == "store.link_verified"
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert list(actions) == ["store.link_verified"]
+
+
+async def test_the_sweep_survives_a_link_payway_no_longer_knows(client, monkeypatch):
+    """One dead link must not stop the pass, and must not be rewritten into anything."""
+    probe_returning(monkeypatch, "inconclusive")
+    _account, headers, payload = await _store_payload(client, PAYWAY_LINK)
+    created = (await client.post("/api/v1/stores", json=payload, headers=headers)).json()
+
+    probe_returning(monkeypatch, "not_found")
+    async with session_factory() as session:
+        summary = await store_svc.reverify_unconfirmed_links(session)
+
+    assert summary == {"checked": 0, "promoted": 0, "refused": 1, "failed": 0}
+    assert await _store_status(created["id"]) == "draft"
+    assert (await link_row(created["id"])).raw_link == PAYWAY_LINK
+
+
+async def test_the_sweep_leaves_a_disabled_store_alone(client, monkeypatch):
+    """Verification writes, so it follows the same rule as every other write here."""
+    probe_returning(monkeypatch, "inconclusive")
+    _account, headers, payload = await _store_payload(client, PAYWAY_LINK)
+    created = (await client.post("/api/v1/stores", json=payload, headers=headers)).json()
+    await client.post(f"/api/v1/stores/{created['id']}/disable", headers=headers)
+
+    calls: list[str] = []
+    probe_returning(monkeypatch, "ok", calls=calls)
+    async with session_factory() as session:
+        summary = await store_svc.reverify_unconfirmed_links(session)
+
+    assert summary == {"checked": 0, "promoted": 0, "refused": 0, "failed": 0}
+    assert calls == []
+    assert await _store_status(created["id"]) == "disabled"
+
+
+async def test_the_worker_runs_the_sweep_from_its_heartbeat(client, monkeypatch):
+    """The heartbeat payload is the only thing the worker needs: no ids, no batches."""
+    probe_returning(monkeypatch, "inconclusive")
+    _account, headers, payload = await _store_payload(client, PAYWAY_LINK)
+    created = (await client.post("/api/v1/stores", json=payload, headers=headers)).json()
+
+    probe_returning(monkeypatch, "ok")
+    worker = LinkVerificationWorker()
+    result = await worker.process(
+        Job(
+            queue_name=LinkVerificationWorker.queue_name,
+            payload=link_reverify_heartbeat_job_payload(),
+        )
+    )
+
+    assert result["ok"] is True
+    assert result["promoted"] == 1
+    assert await _store_status(created["id"]) == "active"
+
+
+def test_the_heartbeat_dedup_key_changes_hourly():
+    """One sweep per hour, whichever process asks: the transport does the dedup."""
+    first = datetime(2026, 12, 10, 9, 5, tzinfo=UTC)
+    same_hour = datetime(2026, 12, 10, 9, 55, tzinfo=UTC)
+    next_hour = datetime(2026, 12, 10, 10, 0, tzinfo=UTC)
+
+    assert link_reverify_heartbeat_dedup_key(first) == link_reverify_heartbeat_dedup_key(
+        same_hour
+    )
+    assert link_reverify_heartbeat_dedup_key(first) != link_reverify_heartbeat_dedup_key(
+        next_hour
+    )

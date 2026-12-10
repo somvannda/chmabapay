@@ -12,6 +12,14 @@ function paywaySlug(input: string): string {
   return last || s;
 }
 
+// Just enough of the create answer to decide where to send the merchant next.
+type CreatedStore = {
+  id: string;
+  status?: string;
+  link?: { verification?: string | null } | null;
+  links?: { verification?: string | null }[] | null;
+};
+
 export default function DashboardStoresNewPage() {
   const router = useRouter();
 
@@ -100,6 +108,19 @@ export default function DashboardStoresNewPage() {
         body: JSON.stringify(buildBody()),
       });
       if (res.status === 201) {
+        const created = (await res.json().catch(() => null)) as CreatedStore | null;
+        const links = created?.links ?? (created?.link ? [created.link] : []);
+        const unconfirmed = links.some(
+          (link) => link.verification === "unverified",
+        );
+        // The list would show this store as DRAFT with no explanation, and this is the
+        // one moment the merchant is looking: they have just handed us a link. When
+        // PayWay could not confirm it, the store's own settings page is where the
+        // reason and the retry live, so land them there rather than on a badge.
+        if (created?.id && (unconfirmed || created.status === "draft")) {
+          router.push(`/dashboard/${created.id}/settings`);
+          return;
+        }
         router.push("/dashboard/stores");
         return;
       }

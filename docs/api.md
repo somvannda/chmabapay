@@ -26,6 +26,7 @@ in the second section below.
 | POST | `/api/v1/stores` | Create a store, with one destination (`link`) or one per currency (`links`) |
 | PUT | `/api/v1/stores/:id` | Update a store (alias of `PATCH /api/v1/stores/:id`) |
 | PUT | `/api/v1/stores/:id/link` | Attach or replace the destination for one currency |
+| POST | `/api/v1/stores/:id/link/verify` | Re-check the stored link; promotes a `draft` store when PayWay confirms it |
 | POST | `/api/v1/transactions/token/renew` | Request a fresh short-lived Bakong JWT |
 
 ## Two surfaces, and why they are separate
@@ -131,6 +132,15 @@ need to know every currency the store can be charged in.
 `PUT /api/v1/stores/:id/link` writes the link for the currency it names and leaves the other
 alone. A store that holds both must name the currency — `400 link_currency_required` — rather
 than have the API guess which payout destination to replace.
+
+A link is verified once, where it is written. If ABA PayWay could not be reached at that
+moment the link is stored `unverified` and the store stays `draft`: "active" would be a claim
+about a destination we never confirmed. A draft store with a link still takes payments. `POST
+/api/v1/stores/:id/link/verify` takes no body and re-probes the stored link, promoting the
+store to `active` when PayWay now confirms it; without a link it answers the store unchanged.
+The platform also re-probes unconfirmed links on an hourly sweep (`W7`, deduped per hour,
+bounded by `LINK_REVERIFY_BATCH_SIZE`), so a store created during an ABA outage goes live
+without anyone pressing the retry.
 
 ## POST /api/v1/payments
 
