@@ -26,6 +26,7 @@ in the second section below.
 | POST | `/api/v1/stores` | Create a store, with one destination (`link`) or one per currency (`links`) |
 | PUT | `/api/v1/stores/:id` | Update a store (alias of `PATCH /api/v1/stores/:id`) |
 | PUT | `/api/v1/stores/:id/link` | Attach or replace the destination for one currency |
+| DELETE | `/api/v1/stores/:id/link` | Remove a destination; the store falls back to `draft` if it was the last |
 | POST | `/api/v1/stores/:id/link/verify` | Re-check the stored link; promotes a `draft` store when PayWay confirms it |
 | POST | `/api/v1/transactions/token/renew` | Request a fresh short-lived Bakong JWT |
 
@@ -132,6 +133,11 @@ need to know every currency the store can be charged in.
 `PUT /api/v1/stores/:id/link` writes the link for the currency it names and leaves the other
 alone. A store that holds both must name the currency — `400 link_currency_required` — rather
 than have the API guess which payout destination to replace.
+
+`DELETE /api/v1/stores/:id/link` is the way out: `?currency=` picks which one, and is only
+optional when the store holds a single link. A store that loses its last destination answers
+`status: draft`, because `active` is a claim that a destination exists — codes already issued
+are unaffected, new payments are refused until another link is attached.
 
 A link is verified once, where it is written. If ABA PayWay could not be reached at that
 moment the link is stored `unverified` and the store stays `draft`: "active" would be a claim

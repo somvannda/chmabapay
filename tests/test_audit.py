@@ -57,6 +57,7 @@ AUDITED: dict[tuple[str, str], tuple[str, ...]] = {
     ("post", "/api/v1/webhooks/{endpoint_id}/rotate-secret"): ("webhook.secret_rotated",),
     ("post", "/api/v1/stores"): ("store.created", "store.link_set"),
     ("put", "/api/v1/stores/{public_id}/link"): ("store.link_set",),
+    ("delete", "/api/v1/stores/{public_id}/link"): ("store.link_removed",),
     ("put", "/api/v1/stores/{public_id}"): ("store.updated", "store.link_set"),
     ("patch", "/api/v1/stores/{public_id}"): ("store.updated", "store.link_set"),
     ("post", "/api/v1/stores/{public_id}/disable"): ("store.disabled",),
@@ -399,6 +400,47 @@ async def test_the_payout_destination_is_recorded_whenever_it_changes(client):
     ]
     assert all(entry.actor_account_id == account.id for entry in links)
     assert all(entry.target_type == "Store" for entry in links)
+
+
+async def test_removing_a_link_is_recorded_with_what_was_taken_away(client):
+    """Taking a destination out is the change most worth being able to answer for.
+
+    The row names the currency, the PayWay account it pointed at and the status the
+    store fell to — the three questions asked when money went somewhere unexpected.
+    """
+    account = await make_account()
+    raw_key, _ = await make_key(account)
+    headers = bearer(raw_key)
+
+    created = await client.post(
+        "/api/v1/stores",
+        json={
+            "name": "Sokha Cafe",
+            "link": {
+                "raw_link": "https://link.payway.com.kh/sokha",
+                "merchant_account_id": "sokhapayway",
+            },
+        },
+        headers=headers,
+    )
+    assert created.status_code == 201
+    assert created.json()["status"] == "active"
+    public_id = created.json()["id"]
+
+    removed = await client.delete(f"/api/v1/stores/{public_id}/link", headers=headers)
+    assert removed.status_code == 200
+    assert removed.json()["status"] == "draft"
+
+    entries = await rows("store.link_removed")
+    assert len(entries) == 1
+    assert entries[0].details == {
+        "currency": "USD",
+        "merchant_account_id": "sokhapayway",
+        "verification": "verified",
+        "status": "draft",
+    }
+    assert entries[0].actor_account_id == account.id
+    assert entries[0].target_type == "Store"
 
 
 async def test_store_mutations_are_recorded(client):
