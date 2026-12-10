@@ -67,6 +67,12 @@ export const errorGroups: ErrorGroup[] = [
         meaning: "No store with that `public_id` on this account.",
       },
       {
+        status: 404,
+        code: "link_not_found",
+        meaning:
+          "The store has no payment link to act on — either none at all, or none in the currency named. A draft store with no link is this state, not an error in the request.",
+      },
+      {
         status: 400,
         code: "store_disabled",
         meaning:

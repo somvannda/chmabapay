@@ -321,6 +321,147 @@ async def test_verify_does_not_take_a_live_store_offline(client, monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
+# Removing a destination
+# --------------------------------------------------------------------------- #
+async def _link_currencies(store_public_id: str) -> list[str]:
+    async with session_factory() as session:
+        rows = (
+            await session.execute(
+                select(models.PaymentLink.currency)
+                .join(models.Store, models.Store.id == models.PaymentLink.store_id)
+                .where(models.Store.public_id == store_public_id)
+                .order_by(models.PaymentLink.id)
+            )
+        ).scalars().all()
+    return list(rows)
+
+
+async def _dual_store(client, monkeypatch) -> tuple[dict, dict[str, str]]:
+    """A store holding a dollars link and a riel one, both confirmed."""
+
+    async def fake(raw_link: str, *, timeout: float = 6.0):
+        # The riel slug reports KHR, the way the conftest stub does: PayWay's own answer
+        # is what lets a KHR destination pass the fail-closed currency check.
+        slug = payway_parser._extract_slug(raw_link)
+        return payway_parser.PayWayLinkCheck(
+            outcome="ok",
+            slug=slug,
+            merchant_name="Dual Merchant",
+            currency="KHR" if "khr" in (slug or "").lower() else None,
+        )
+
+    monkeypatch.setattr(payway_parser, "verify_link", fake)
+    account = await make_account(email="dual@chmaba.test", name="Dual Merchant")
+    raw_key, _ = await make_key(account)
+    headers = {"Authorization": f"Bearer {raw_key}"}
+    res = await client.post(
+        "/api/v1/stores",
+        json={
+            "name": "Dual Store",
+            "links": [
+                {
+                    "raw_link": "https://link.payway.com.kh/dual-usd",
+                    "merchant_account_id": "dual-usd",
+                    "currency": "USD",
+                },
+                {
+                    "raw_link": "https://link.payway.com.kh/dual-khr",
+                    "merchant_account_id": "dual-khr",
+                    "currency": "KHR",
+                },
+            ],
+        },
+        headers=headers,
+    )
+    assert res.status_code == 201, res.text
+    return res.json(), headers
+
+
+async def test_removing_the_last_link_drops_the_store_to_draft(client, monkeypatch):
+    """`active` is a claim that a destination exists; with none, the claim is false.
+
+    This is the other half of the draft story: a merchant who takes a wrong destination
+    out should not be left reading "active" on a store that cannot mint a code.
+    """
+    probe_returning(monkeypatch, "ok")
+    _account, headers, payload = await _store_payload(client, PAYWAY_LINK)
+    created = (await client.post("/api/v1/stores", json=payload, headers=headers)).json()
+    assert created["status"] == "active"
+
+    res = await client.delete(f"/api/v1/stores/{created['id']}/link", headers=headers)
+    assert res.status_code == 200, res.text
+    assert res.json()["status"] == "draft"
+    assert res.json()["link"] is None
+    assert await _link_currencies(created["id"]) == []
+
+    # And it is a real refusal downstream: no destination, no code.
+    payment = await client.post(
+        "/api/v1/payments",
+        json={"amount": 1.0, "store": created["id"], "hosted_qr": False},
+        headers=headers,
+    )
+    assert payment.status_code == 400, payment.text
+    assert payment.json()["detail"] == "payment_link_disabled"
+
+
+async def test_removing_one_currency_leaves_the_other_and_stays_active(
+    client, monkeypatch
+):
+    """A dual-currency store that drops riel is still a live dollar store."""
+    store, headers = await _dual_store(client, monkeypatch)
+    assert store["status"] == "active"
+    assert sorted(await _link_currencies(store["id"])) == ["KHR", "USD"]
+
+    res = await client.delete(
+        f"/api/v1/stores/{store['id']}/link?currency=KHR", headers=headers
+    )
+    assert res.status_code == 200, res.text
+    assert res.json()["status"] == "active"
+    assert await _link_currencies(store["id"]) == ["USD"]
+    assert res.json()["link"]["currency"] == "USD"
+
+
+async def test_removing_a_currency_from_a_two_link_store_needs_the_currency(
+    client, monkeypatch
+):
+    """Two destinations and no currency named: the API refuses rather than guessing
+    which payout destination to take away."""
+    store, headers = await _dual_store(client, monkeypatch)
+
+    res = await client.delete(f"/api/v1/stores/{store['id']}/link", headers=headers)
+    assert res.status_code == 400, res.text
+    assert res.json()["detail"].startswith("link_currency_required:")
+    assert sorted(await _link_currencies(store["id"])) == ["KHR", "USD"]
+
+
+async def test_removing_a_currency_the_store_does_not_hold_is_a_404(
+    client, monkeypatch
+):
+    probe_returning(monkeypatch, "ok")
+    _account, headers, payload = await _store_payload(client, PAYWAY_LINK)
+    created = (await client.post("/api/v1/stores", json=payload, headers=headers)).json()
+
+    res = await client.delete(
+        f"/api/v1/stores/{created['id']}/link?currency=KHR", headers=headers
+    )
+    assert res.status_code == 404, res.text
+    assert res.json()["detail"] == "link_not_found"
+    assert await _link_currencies(created["id"]) == ["USD"]
+
+
+async def test_removing_a_link_from_a_disabled_store_is_refused(client, monkeypatch):
+    probe_returning(monkeypatch, "ok")
+    _account, headers, payload = await _store_payload(client, PAYWAY_LINK)
+    created = (await client.post("/api/v1/stores", json=payload, headers=headers)).json()
+    await client.post(f"/api/v1/stores/{created['id']}/disable", headers=headers)
+
+    res = await client.delete(f"/api/v1/stores/{created['id']}/link", headers=headers)
+    assert res.status_code == 400, res.text
+    assert res.json()["detail"] == "store_disabled"
+    assert await _link_currencies(created["id"]) == ["USD"]
+
+
+# --------------------------------------------------------------------------- #
 # The sweep that does not need the merchant to press anything
 # --------------------------------------------------------------------------- #
 async def _store_status(public_id: str) -> str:

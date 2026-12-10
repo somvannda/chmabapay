@@ -555,6 +555,75 @@ def _promote_when_confirmed(
     return True
 
 
+async def remove_link(
+    session: AsyncSession,
+    account: models.Account,
+    store_public_id: str,
+    currency: str | None = None,
+) -> models.Store:
+    """Delete one destination, and let the store fall back to `draft` if it was the last.
+
+    The write paths could only add or replace: clearing a field in Settings and saving
+    silently left the old link in place, so a merchant could not go from two currencies
+    to one, or take a wrong destination out at all without replacing it with another.
+
+    `currency` names which one when the store holds both. With one link the currency is
+    optional, because there is only one answer — the same reasoning `_carry_forward_currency`
+    follows for updates.
+
+    The status is derived, not remembered: a store that loses its last destination says
+    `draft`, because `active` is a claim that a destination exists. Removing one of two
+    leaves an `active` store active — it still settles in the currency that remains.
+    """
+    store = await get_store(session, account, store_public_id)
+    if store.status == models.STORE_DISABLED:
+        # As everywhere else here: a disabled store is left alone until `enable`.
+        raise HTTPException(status_code=400, detail="store_disabled")
+
+    links = await load_links(session, store.id)
+    if not links:
+        raise HTTPException(status_code=404, detail="link_not_found")
+
+    wanted = normalize_currency(currency) if currency else None
+    target: models.PaymentLink | None
+    if wanted is None:
+        if len(links) > 1:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "link_currency_required: this store has a link for each currency, so "
+                    "`currency` must say which one is being removed."
+                ),
+            )
+        target = links[0]
+    else:
+        target = next((link for link in links if link.currency == wanted), None)
+        if target is None:
+            raise HTTPException(status_code=404, detail="link_not_found")
+
+    remaining = len(links) - 1
+    await session.delete(target)
+    audit.record(
+        session,
+        actor=account,
+        action="store.link_removed",
+        target_type="Store",
+        target_id=store.id,
+        details={
+            "currency": target.currency,
+            "merchant_account_id": target.merchant_account_id,
+            "verification": target.verification,
+            "status": models.STORE_DRAFT if remaining == 0 else store.status,
+        },
+    )
+    if remaining == 0 and store.status == models.STORE_ACTIVE:
+        store.status = models.STORE_DRAFT
+
+    await session.commit()
+    await session.refresh(store)
+    return store
+
+
 async def verify_links(
     session: AsyncSession, account: models.Account, store_public_id: str
 ) -> models.Store:

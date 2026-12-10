@@ -103,6 +103,10 @@ export default function StoreSettingsPage({
   const [storeStatus, setStoreStatus] = useState<string | null>(null);
   const [plSaving, setPlSaving] = useState(false);
   const [verifying, setVerifying] = useState(false);
+  // Which currency's destination is being deleted, so only that button shows progress.
+  const [removingCurrency, setRemovingCurrency] = useState<"USD" | "KHR" | null>(
+    null,
+  );
   const [plSuccess, setPlSuccess] = useState<string | null>(null);
   const [plError, setPlError] = useState<string | null>(null);
 
@@ -346,6 +350,49 @@ export default function StoreSettingsPage({
       setVerifying(false);
     }
   }, [publicId, syncLinks]);
+
+  /**
+   * Delete one destination.
+   *
+   * Replacing a link was the only option: clearing the field and saving left the old
+   * one on the store, so going from two currencies to one had no path at all. The
+   * confirm spells out the consequence, because removing the last destination drops the
+   * store to a draft and new payments stop — while codes already issued keep working.
+   */
+  const handleRemoveLink = useCallback(
+    async (currency: "USD" | "KHR") => {
+      if (
+        !window.confirm(
+          `Remove the ${currency} payment link?\n\nNew ${currency} payments are refused until you add another, and the store goes back to a draft if this was its last destination. Codes already issued are not affected.`,
+        )
+      ) {
+        return;
+      }
+      setRemovingCurrency(currency);
+      setPlError(null);
+      setPlSuccess(null);
+      setActionError(null);
+      try {
+        const res = await fetch(
+          `/api/v1/stores/${publicId}/link?currency=${currency}`,
+          { method: "DELETE", credentials: "include" },
+        );
+        if (!res.ok) throw new Error(await readApiError(res));
+        const data = (await res.json()) as StoreSettings;
+        syncLinks(data);
+        setPlSuccess(
+          (data.status || "").toLowerCase() === "draft"
+            ? "Link removed. This store has no destination now, so it is a draft and cannot mint a code until you add one."
+            : "Link removed. The store still settles through its other destination.",
+        );
+      } catch (e) {
+        setPlError(e instanceof Error ? e.message : String(e));
+      } finally {
+        setRemovingCurrency(null);
+      }
+    },
+    [publicId, syncLinks],
+  );
 
   const handleTelegramSave = useCallback(
     async (e: React.FormEvent) => {
@@ -732,6 +779,21 @@ export default function StoreSettingsPage({
                     onChange={(e) => setUsdLink(e.target.value)}
                     placeholder="https://link.payway.com.kh/ABAPAY…"
                   />
+                  {usdStored && !paywayUnsupported && (
+                    <div className="dash-hint">
+                      Saved on the store.{" "}
+                      <button
+                        type="button"
+                        className="dash-link-btn"
+                        onClick={() => handleRemoveLink("USD")}
+                        disabled={removingCurrency === "USD"}
+                      >
+                        {removingCurrency === "USD"
+                          ? "Removing…"
+                          : "Remove this link"}
+                      </button>
+                    </div>
+                  )}
                 </div>
                 <div className="dash-field">
                   <label htmlFor="ss-payway-merchant-usd">
@@ -777,6 +839,21 @@ export default function StoreSettingsPage({
                         onChange={(e) => setKhrLink(e.target.value)}
                         placeholder="https://link.payway.com.kh/ABAPAY…"
                       />
+                      {khrStored && !paywayUnsupported && (
+                        <div className="dash-hint">
+                          Saved on the store.{" "}
+                          <button
+                            type="button"
+                            className="dash-link-btn"
+                            onClick={() => handleRemoveLink("KHR")}
+                            disabled={removingCurrency === "KHR"}
+                          >
+                            {removingCurrency === "KHR"
+                              ? "Removing…"
+                              : "Remove this link"}
+                          </button>
+                        </div>
+                      )}
                     </div>
                     <div className="dash-field">
                       <label htmlFor="ss-payway-merchant-khr">

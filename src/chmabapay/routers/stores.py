@@ -7,7 +7,7 @@ moment one of its end-users supplies their ABA PayWay link.
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -147,6 +147,24 @@ async def enable_store(
     """Reverse `disable`. Answers `active`, or `draft` when the store has no link
     left to receive money — see `services.stores.enable_store`."""
     store = await svc.enable_store(session, ctx.account, public_id)
+    return await _with_link(session, store)
+
+
+@router.delete("/{public_id}/link", response_model=schemas.StoreOut)
+async def remove_link(
+    public_id: str,
+    currency: str | None = Query(
+        default=None,
+        description=(
+            "Which destination to remove. Optional when the store holds one link; "
+            "required when it holds one per currency."
+        ),
+    ),
+    ctx: AuthContext = Depends(_require_store_manage),
+    session: AsyncSession = Depends(get_session),
+):
+    """Remove a destination. The store falls back to `draft` if it was the last one."""
+    store = await svc.remove_link(session, ctx.account, public_id, currency)
     return await _with_link(session, store)
 
 
