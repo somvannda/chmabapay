@@ -703,18 +703,29 @@ def _parse_iife(html: str) -> dict[str, Any] | None:
 
     # Extract the assignments p.transaction_summary = {...}, p.required_fields = {...}
     # (NOT the return-object literal form checkout.transaction_summary:{}, which is empty)
+    #
+    # The object being assigned is an IIFE *parameter*, and its name is whatever the
+    # minifier picked — it was `p`, and on 2026-12-10 the live page started emitting
+    # `q`. Pinning the letter meant every link read as `inconclusive / no merchant
+    # name` from that day on, which silently stopped every new store from ever
+    # leaving `draft`: the probe's answer was our parse failing, not ABA's. The root
+    # is any identifier, and it is matched as one.
+    _root = r"\b[A-Za-z_$][\w$]*"
     for key, re_pat in [
         (
             "transaction_summary",
-            re.compile(r"\bp\.transaction_summary\s*=\s*(\{)"),
+            re.compile(_root + r"\.transaction_summary\s*=\s*(\{)"),
         ),
         (
             "order_details",
-            re.compile(r"\bp\.transaction_summary[^{]*\{(?:[^{}]|\{[^{}]*\})*order_details\s*:\s*(\{)"),
+            re.compile(
+                _root
+                + r"\.transaction_summary[^{]*\{(?:[^{}]|\{[^{}]*\})*order_details\s*:\s*(\{)"
+            ),
         ),
         (
             "required_fields",
-            re.compile(r"\bp\.required_fields\s*=\s*(\{)"),
+            re.compile(_root + r"\.required_fields\s*=\s*(\{)"),
         ),
     ]:
         m = re_pat.search(body)
